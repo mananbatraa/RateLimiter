@@ -61,8 +61,14 @@ Build window: Nov 18–19, 2026 (scheduled runs at 10:40 AM, 4:40 PM and 10:40 P
 - Coverage unchanged from the previous run (config 98.8%, limiter 97.2%, middleware 100%, server 95.5%, cmd 76.7%).
 - Sandbox note: `go test -cover ./...` exits 1 here only because the sandbox Go toolchain lacks `covdata` for the test-less metrics package; all tests pass, and CI runs the same command green.
 
+## Improvements after the build window
+
+### Dec 5, 3:20 AM
+- gRPC unary and stream server interceptors (`internal/middleware/grpc.go`) sharing `Options` with the HTTP middleware: rules match the full method name as a path (calls count as POST), `header:` keys read metadata, `ip` reads the peer or `x-forwarded-for` under TrustProxy. Limited calls return `RESOURCE_EXHAUSTED` with `RetryInfo` + `ErrorInfo`; fail-closed outages return `UNAVAILABLE`; `ratelimit-*` / `retry-after` sent as header metadata. Streams are checked once on open.
+- `decide` now takes a context instead of an `*http.Request`, so both protocols share it.
+- 10 new tests (12 cases) over a real gRPC connection on bufconn with the health service: limits + details, service prefix + default, methods list, metadata keys, TrustProxy, open/closed/local failure policy, shadow rules, streams. Middleware coverage 99.3%.
+
 ## Next steps
 The build window for this project has ended (the next slot moves to secure-auth-file-share). Ideas if it is picked up again:
 1. A Helm chart or Kubernetes manifests with the rules file as a ConfigMap (hot reload already handles symlink swaps).
-2. gRPC interceptor next to the net/http middleware.
-3. Optional `WAIT`-after-write mode for a hard ceiling during Sentinel failover (see README "Failover behaviour").
+2. Optional `WAIT`-after-write mode for a hard ceiling during Sentinel failover (see README "Failover behaviour").

@@ -2,19 +2,20 @@
 
 A distributed API rate limiter in Go, backed by Redis. Any number of app replicas share one Redis, and limits hold across all of them. Each decision is a single atomic Lua script that takes about 30 µs.
 
-It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`), or as Go middleware you can drop into your own server.
+It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`), as Go middleware you can drop into your own server, or as gRPC interceptors that enforce the same rules on unary and streaming calls.
 
 - **Three algorithms:** token bucket, sliding window log and sliding window counter, chosen per route.
 - **Atomic and skew-proof:** every check is one Redis Lua script that reads the clock with Redis `TIME`, so there are no read-modify-write races and no reliance on app server clocks.
 - **Per-route YAML rules:** match on path prefix and method, then limit by client IP, API key header or a global budget. Rules can also give a request a weighted cost.
 - **Standard headers:** `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` and `RateLimit-Policy` (IETF draft), plus `Retry-After` on `429`.
 - **Graceful degradation:** if Redis is down, fail open (serve traffic), fail closed (`503`), or fail **local**: keep limiting with an in-process limiter on each replica that makes the same decisions as the Lua scripts. A circuit breaker stops paying the Redis timeout on every request during an outage.
+- **gRPC too:** unary and stream server interceptors share the rules file, limiters, failure policy, shadow rules and metrics with the HTTP middleware. Limited calls fail with `RESOURCE_EXHAUSTED` carrying standard `RetryInfo` and `ErrorInfo` details, and `ratelimit-*` / `retry-after` arrive as response metadata.
 - **Shadow rules:** mark a rule `shadow: true` to run a candidate limit on live traffic next to the one in force. Would-be rejections are counted and logged, but never enforced.
 - **Any Redis topology:** standalone, Sentinel (follows failovers) or Cluster (`REDIS_MODE`). Keys carry a hash tag, so every Lua script stays on one slot; integration tests check exact limits on a 3-master cluster and across a live Sentinel failover.
 - **Hot reload:** edit `rules.yaml` and send `SIGHUP` (or let it poll). Invalid edits are rejected and the last good rules stay in force.
 - **Observability:** Prometheus metrics for decisions, latency, backend errors, breaker state and reloads, a provisioned Grafana dashboard, `/healthz`, `/readyz`, and a token-protected `/admin/rules` that shows the rules in force and the hash of the file they came from.
 - **Load tested:** k6 against two replicas lets through 319 of 6,000 requests where the configured limit allows 320, with p99 under 1.5 ms; with Redis stopped mid-run the local fallback holds the same ~11 req/s and no request fails (see [Load test results](#load-test-results)).
-- **Tested:** 136 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
+- **Tested:** 148 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
 
 ## Architecture
 
@@ -192,6 +193,16 @@ if err == nil && !res.Allowed {
 }
 ```
 
+For gRPC, pass the same options to the interceptors:
+
+```go
+opts := middleware.Options{Limiter: lim, Rules: store, Fallback: limiter.NewMemory(nil), Metrics: m, Timeout: 50 * time.Millisecond}
+srv := grpc.NewServer(
+    grpc.UnaryInterceptor(middleware.UnaryServerInterceptor(opts)),
+    grpc.StreamInterceptor(middleware.StreamServerInterceptor(opts)),
+)
+```
+
 `limiter.NewMemory(nil)` gives a single-process limiter with the same interface, and `limiter.NewBreaker(lim, limiter.BreakerOptions{})` wraps any limiter in a circuit breaker.
 
 ## Metrics
@@ -205,6 +216,26 @@ if err == nil && !res.Allowed {
 | `ratelimiter_rule_reloads_total` | counter | `result` (`reloaded`, `unchanged`, `rejected`) |
 
 The Grafana dashboard ([`deploy/grafana/dashboards/ratelimiter.json`](deploy/grafana/dashboards/ratelimiter.json)) is provisioned automatically by docker-compose: decision rate, limited %, p50/p99 latency, decisions by outcome, limited by rule, backend errors with breaker state, reloads, and for each shadow rule the share of its traffic it would have limited.
+
+## gRPC
+
+`middleware.UnaryServerInterceptor` and `middleware.StreamServerInterceptor` take the same `Options` as the HTTP middleware, so one rules file, one Redis and one set of metrics cover both protocols. The rules need no new syntax because a gRPC call already looks like an HTTP request: it is a `POST` over HTTP/2 to `/package.Service/Method`.
+
+| Rules file | gRPC meaning |
+|---|---|
+| `path_prefix: /shop.v1.Orders/Create` | one method |
+| `path_prefix: /shop.v1.Orders/` | every method of the service |
+| `methods: [POST]` | matches every call (`[GET]` matches none) |
+| `key: header:X-API-Key` | the `x-api-key` request metadata; missing → `INVALID_ARGUMENT` |
+| `key: ip` | the peer address, or the first `x-forwarded-for` entry with `TRUST_PROXY` |
+
+| Outcome | Status | Details and metadata |
+|---|---|---|
+| allowed | handler runs | `ratelimit-limit`, `ratelimit-remaining`, `ratelimit-reset`, `ratelimit-policy` headers |
+| limited | `RESOURCE_EXHAUSTED` | `RetryInfo{retry_delay}`, `ErrorInfo{reason: RATE_LIMITED, domain: ratelimiter, metadata: {rule}}`, plus `retry-after` |
+| Redis down, `failure_policy: closed` | `UNAVAILABLE` | `RetryInfo` of 1 s, `ErrorInfo{reason: LIMITER_UNAVAILABLE}` |
+
+`RetryInfo` is the detail gRPC clients and service meshes already read to back off, so a well-behaved client waits exactly as long as the limiter asks. A stream is checked once when it opens and costs the rule's `cost` once; messages on an open stream are not limited. The `local` fallback, circuit breaker and shadow rules behave exactly as they do for HTTP (`internal/middleware/grpc_test.go` covers each over a real gRPC connection on an in-memory listener).
 
 ## Shadow rules
 
@@ -243,7 +274,7 @@ The trade-off is Redis's asynchronous replication. Until Sentinel demotes the ol
 ## Testing
 
 ```bash
-make test          # unit tests (miniredis, fake clock): algorithms, config, middleware, server
+make test          # unit tests (miniredis, fake clock): algorithms, config, middleware, gRPC, server
 make integration   # + real Redis: atomicity under concurrency, real-clock refill/expiry
 make bench         # per-decision latency: Redis and in-memory
 make fuzz          # fuzz the rules parser for 30s
@@ -311,7 +342,7 @@ The dashboard during an outage run with search and login traffic alongside: the 
 cmd/ratelimiter/      entrypoint: build (wiring) and serve (listener, reload, graceful shutdown), tested end to end
 internal/limiter/     algorithms: Lua scripts + Redis limiter, in-memory limiter, circuit breaker, property tests
 internal/config/      YAML rules + env settings, strict validation, hot-reload store
-internal/middleware/  net/http middleware: rule matching, client keys, headers, failure policy
+internal/middleware/  net/http middleware and gRPC interceptors: rule matching, client keys, headers, failure policy
 internal/metrics/     Prometheus collectors
 internal/server/      routes: /healthz, /readyz, /metrics, /admin/rules, demo API or reverse proxy
 scripts/              redis-topologies.sh: throwaway Redis Cluster + Sentinel for the topology tests
