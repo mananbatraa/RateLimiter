@@ -66,7 +66,7 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 				return
 			}
 
-			d := opts.decide(r, rules, rule, clientKey)
+			d := opts.decide(r.Context(), rules, rule, clientKey)
 			switch {
 			case d.err != nil && rules.FailurePolicy == config.FailClosed:
 				record(opts.Metrics, rule, "error_rejected")
@@ -101,7 +101,7 @@ func (opts Options) shadow(r *http.Request, rules *config.Rules, rule *config.Ru
 	if !ok {
 		return
 	}
-	d := opts.decide(r, rules, rule, clientKey)
+	d := opts.decide(r.Context(), rules, rule, clientKey)
 	switch {
 	case d.err != nil:
 		record(opts.Metrics, rule, "shadow_error")
@@ -126,8 +126,7 @@ type decision struct {
 
 // decide asks the primary limiter and, under the "local" failure policy,
 // falls back to the in-process limiter when the primary fails.
-func (opts Options) decide(r *http.Request, rules *config.Rules, rule *config.Rule, clientKey string) decision {
-	ctx := r.Context()
+func (opts Options) decide(ctx context.Context, rules *config.Rules, rule *config.Rule, clientKey string) decision {
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
