@@ -2,9 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -156,4 +158,52 @@ func TestAdminRulesFixedRulesHaveNoHash(t *testing.T) {
 	if v.SHA256 != "" || v.LoadedAt != nil || len(v.Rules) != 1 {
 		t.Fatalf("unexpected view for fixed rules: %+v", v)
 	}
+}
+
+func TestAdminRulesShowOverridesWithoutClients(t *testing.T) {
+	rules, err := config.ParseRules([]byte(`
+rules:
+  - name: search
+    path_prefix: /api/search
+    limit: 10
+    window: 1m
+    key: header:X-API-Key
+    overrides:
+      - {name: pro, clients: [very-secret-key-1, very-secret-key-2], limit: 1000, window: 1h}
+      - {name: ops, clients: [very-secret-key-3], exempt: true}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newAdminServer(t, "tok", rules)
+	v := fetchRules(t, srv)
+	ovs := v.Rules[0].Overrides
+	want := []overrideView{
+		{Name: "pro", Clients: 2, Limit: 1000, Window: "1h0m0s"},
+		{Name: "ops", Clients: 1, Exempt: true},
+	}
+	if len(ovs) != 2 || ovs[0] != want[0] || ovs[1] != want[1] {
+		t.Fatalf("overrides view = %+v, want %+v", ovs, want)
+	}
+	raw := fetchRaw(t, srv)
+	if strings.Contains(raw, "very-secret") {
+		t.Fatalf("admin view leaks client keys: %s", raw)
+	}
+}
+
+func fetchRaw(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	req := httptest.NewRequest("GET", srv.URL+"/admin/rules", nil)
+	req.RequestURI = ""
+	req.Header.Set("Authorization", "Bearer tok")
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

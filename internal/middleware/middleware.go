@@ -68,22 +68,25 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 
 			d := opts.decide(r.Context(), rules, rule, clientKey)
 			switch {
+			case d.exempt:
+				record(opts.Metrics, rule, d.tier, "exempt")
+				next.ServeHTTP(w, r)
 			case d.err != nil && rules.FailurePolicy == config.FailClosed:
-				record(opts.Metrics, rule, "error_rejected")
+				record(opts.Metrics, rule, d.tier, "error_rejected")
 				w.Header().Set("Retry-After", "1")
 				writeError(w, http.StatusServiceUnavailable, "limiter_unavailable",
 					"rate limiter is unavailable, try again shortly")
 			case d.err != nil:
-				record(opts.Metrics, rule, "error_allowed")
+				record(opts.Metrics, rule, d.tier, "error_allowed")
 				next.ServeHTTP(w, r)
 			case !d.res.Allowed:
 				setHeaders(w.Header(), d.res, d.rule)
-				record(opts.Metrics, rule, d.prefix+"limited")
+				record(opts.Metrics, rule, d.tier, d.prefix+"limited")
 				w.Header().Set("Retry-After", strconv.FormatInt(ceilSeconds(d.res.RetryAfter), 10))
 				writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			default:
 				setHeaders(w.Header(), d.res, d.rule)
-				record(opts.Metrics, rule, d.prefix+"allowed")
+				record(opts.Metrics, rule, d.tier, d.prefix+"allowed")
 				next.ServeHTTP(w, r)
 			}
 		})
@@ -103,14 +106,16 @@ func (opts Options) shadow(r *http.Request, rules *config.Rules, rule *config.Ru
 	}
 	d := opts.decide(r.Context(), rules, rule, clientKey)
 	switch {
+	case d.exempt:
+		record(opts.Metrics, rule, d.tier, "shadow_exempt")
 	case d.err != nil:
-		record(opts.Metrics, rule, "shadow_error")
+		record(opts.Metrics, rule, d.tier, "shadow_error")
 	case d.res.Allowed:
-		record(opts.Metrics, rule, d.prefix+"shadow_allowed")
+		record(opts.Metrics, rule, d.tier, d.prefix+"shadow_allowed")
 	default:
-		record(opts.Metrics, rule, d.prefix+"shadow_limited")
+		record(opts.Metrics, rule, d.tier, d.prefix+"shadow_limited")
 		opts.Logger.Info("shadow rule would limit request", "rule", rule.Name,
-			"client", clientKey, "retry_after", d.res.RetryAfter)
+			"tier", d.tier, "client", clientKey, "retry_after", d.res.RetryAfter)
 	}
 }
 
@@ -122,18 +127,32 @@ type decision struct {
 	prefix string
 	// err is set when no limiter could decide.
 	err error
+	// tier is the matching override's name, "" for the rule's own limit.
+	tier string
+	// exempt is set when an exempt override matched; no limiter was asked.
+	exempt bool
 }
 
-// decide asks the primary limiter and, under the "local" failure policy,
-// falls back to the in-process limiter when the primary fails.
-func (opts Options) decide(ctx context.Context, rules *config.Rules, rule *config.Rule, clientKey string) decision {
+// decide resolves the client's override, if any, then asks the primary
+// limiter and, under the "local" failure policy, falls back to the
+// in-process limiter when the primary fails. Metrics and logs keep the
+// configured rule's name; the limits and the limiter bucket come from the
+// override when one matches.
+func (opts Options) decide(ctx context.Context, rules *config.Rules, cfg *config.Rule, clientKey string) decision {
+	res := cfg.Resolve(clientKey)
+	d := decision{tier: res.Tier()}
+	if res.Exempt() {
+		d.exempt = true
+		return d
+	}
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 	}
-	key := opts.Limiter.Key(rule.Name, clientKey)
-	d := decision{rule: rule.Limiter()}
+	rule := res.Rule
+	key := opts.Limiter.Key(res.Bucket, clientKey)
+	d.rule = rule.Limiter()
 	start := time.Now()
 	d.res, d.err = opts.Limiter.Allow(ctx, key, d.rule, rule.Cost)
 	if opts.Metrics != nil {
@@ -167,9 +186,13 @@ func setHeaders(h http.Header, res limiter.Result, rule limiter.Rule) {
 	h.Set("RateLimit-Policy", strconv.FormatInt(rule.Limit, 10)+";w="+strconv.FormatInt(ceilSeconds(rule.Window), 10))
 }
 
-func record(m *metrics.Metrics, rule *config.Rule, outcome string) {
-	if m != nil {
-		m.Decisions.WithLabelValues(rule.Name, string(rule.Algorithm), outcome).Inc()
+func record(m *metrics.Metrics, rule *config.Rule, tier, outcome string) {
+	if m == nil {
+		return
+	}
+	m.Decisions.WithLabelValues(rule.Name, string(rule.Algorithm), outcome).Inc()
+	if tier != "" {
+		m.TierDecisions.WithLabelValues(rule.Name, tier, outcome).Inc()
 	}
 }
 

@@ -10,6 +10,8 @@ type Metrics struct {
 	Errors    *prometheus.CounterVec
 	// BreakerOpen is 1 while the Redis circuit breaker is open.
 	BreakerOpen prometheus.Gauge
+	// TierDecisions counts decisions made under a per-client override.
+	TierDecisions *prometheus.CounterVec
 	// RuleReloads counts rules file reloads by result (reloaded, unchanged, rejected).
 	RuleReloads *prometheus.CounterVec
 }
@@ -20,7 +22,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		Decisions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "ratelimiter",
 			Name:      "decisions_total",
-			Help:      "Rate limit decisions by rule, algorithm and outcome (allowed, limited, fallback_allowed, fallback_limited, error_allowed, error_rejected; shadow rules record shadow_allowed, shadow_limited, shadow_error, fallback_shadow_allowed, fallback_shadow_limited).",
+			Help:      "Rate limit decisions by rule, algorithm and outcome (allowed, limited, fallback_allowed, fallback_limited, error_allowed, error_rejected; shadow rules record shadow_allowed, shadow_limited, shadow_error, fallback_shadow_allowed, fallback_shadow_limited; exempt and shadow_exempt for exempt overrides).",
 		}, []string{"rule", "algorithm", "outcome"}),
 		Latency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "ratelimiter",
@@ -38,12 +40,17 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name:      "breaker_open",
 			Help:      "1 while the Redis circuit breaker is open and the failure policy applies without calling Redis.",
 		}),
+		TierDecisions: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "ratelimiter",
+			Name:      "tier_decisions_total",
+			Help:      "Decisions made under a per-client override, by rule, override (tier) and outcome. Also counted in decisions_total.",
+		}, []string{"rule", "tier", "outcome"}),
 		RuleReloads: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "ratelimiter",
 			Name:      "rule_reloads_total",
 			Help:      "Rules file reload attempts by result (reloaded, unchanged, rejected).",
 		}, []string{"result"}),
 	}
-	reg.MustRegister(m.Decisions, m.Latency, m.Errors, m.BreakerOpen, m.RuleReloads)
+	reg.MustRegister(m.Decisions, m.Latency, m.Errors, m.BreakerOpen, m.RuleReloads, m.TierDecisions)
 	return m
 }

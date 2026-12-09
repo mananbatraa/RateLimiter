@@ -3,9 +3,12 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -48,6 +51,125 @@ type Rule struct {
 	// matching shadow rule runs alongside the first matching enforcing rule,
 	// so a new limit can be trialled next to the one in force.
 	Shadow bool `yaml:"shadow"`
+	// Overrides give listed clients different limits than the rule's own:
+	// pricing tiers, a partner with a raised quota, or exempt internal
+	// callers. See Resolve.
+	Overrides []Override `yaml:"overrides"`
+
+	// Built by normalize from Overrides.
+	exact  map[string]*Override
+	hashed map[[sha256.Size]byte]*Override
+	nets   []prefixOverride
+}
+
+// Override is a per-client exception to a rule. A client listed in an
+// override is limited by the override's limit, window and burst (the
+// algorithm and cost stay the rule's), in a bucket of its own, or not at all
+// when Exempt is set.
+type Override struct {
+	// Name labels the override (for example a pricing tier) in metrics, logs
+	// and Redis keys. Unique within its rule.
+	Name string `yaml:"name"`
+	// Clients lists the client keys the override applies to. An entry is an
+	// exact client key (an API key, an IP address), "sha256:<hex>" for the
+	// SHA-256 of a client key so secrets stay out of the rules file, or, for
+	// rules keyed by ip, a CIDR prefix such as 10.0.0.0/8. A client matching
+	// several prefixes gets the most specific one; an exact or hashed entry
+	// beats any prefix.
+	Clients []string `yaml:"clients"`
+	// Limit, Window and Burst replace the rule's values. Window defaults to
+	// the rule's window. Burst is not inherited: unset, it equals Limit.
+	Limit  int64         `yaml:"limit"`
+	Window time.Duration `yaml:"window"`
+	Burst  int64         `yaml:"burst"`
+	// Exempt clients are never limited and never touch the limiter backend.
+	// Exempt overrides take no limit, window or burst.
+	Exempt bool `yaml:"exempt"`
+
+	rule   *Rule  // the effective rule, built by normalize
+	bucket string // "<rule>@<override>"
+}
+
+// Effective returns the rule a client of this override is limited by: the
+// configured rule with the override's limit, window and burst. It is nil
+// until the rules file has been parsed.
+func (ov *Override) Effective() *Rule { return ov.rule }
+
+type prefixOverride struct {
+	prefix netip.Prefix
+	ov     *Override
+}
+
+// Resolution is the outcome of Rule.Resolve for one client.
+type Resolution struct {
+	// Rule is the effective rule: the rule itself, or a copy carrying the
+	// override's limits. Its Name is always the configured rule's name.
+	Rule *Rule
+	// Override is the matching override, or nil.
+	Override *Override
+	// Bucket names the limiter state: the rule's name, or "<rule>@<override>"
+	// so an override never shares counters with the base limit.
+	Bucket string
+}
+
+// Exempt reports whether the client must not be limited at all.
+func (res Resolution) Exempt() bool { return res.Override != nil && res.Override.Exempt }
+
+// Tier is the matching override's name, or "" for the rule's own limit.
+func (res Resolution) Tier() string {
+	if res.Override == nil {
+		return ""
+	}
+	return res.Override.Name
+}
+
+// Resolve picks the limits that apply to clientKey under r. Lookups are a
+// map hit for exact and hashed entries plus a scan of the CIDR entries, so
+// the per-request cost stays flat however many API keys are listed.
+func (r *Rule) Resolve(clientKey string) Resolution {
+	if ov := r.match(clientKey); ov != nil {
+		return Resolution{Rule: ov.rule, Override: ov, Bucket: ov.bucket}
+	}
+	return Resolution{Rule: r, Bucket: r.Name}
+}
+
+func (r *Rule) match(clientKey string) *Override {
+	if len(r.Overrides) == 0 {
+		return nil
+	}
+	if r.Key == "ip" {
+		addr, err := netip.ParseAddr(clientKey)
+		if err != nil {
+			return nil
+		}
+		addr = addr.Unmap()
+		var best *prefixOverride
+		for i := range r.nets {
+			p := &r.nets[i]
+			if p.prefix.Contains(addr) && (best == nil || p.prefix.Bits() > best.prefix.Bits()) {
+				best = p
+			}
+		}
+		if best != nil && best.prefix.IsSingleIP() {
+			return best.ov
+		}
+		if len(r.hashed) > 0 {
+			if ov := r.hashed[sha256.Sum256([]byte(addr.String()))]; ov != nil {
+				return ov
+			}
+		}
+		if best != nil {
+			return best.ov
+		}
+		return nil
+	}
+	if ov := r.exact[clientKey]; ov != nil {
+		return ov
+	}
+	if len(r.hashed) > 0 {
+		return r.hashed[sha256.Sum256([]byte(clientKey))]
+	}
+	return nil
 }
 
 // Limiter converts the rule to the limiter package's representation.
@@ -219,7 +341,134 @@ func normalizeRule(r *Rule) error {
 	if r.Cost < 0 || r.Cost > r.Limiter().Capacity() {
 		return fmt.Errorf("config: rule %q: cost must be between 1 and capacity", r.Name)
 	}
+	return r.buildOverrides()
+}
+
+// buildOverrides validates r.Overrides and indexes their clients.
+func (r *Rule) buildOverrides() error {
+	r.exact, r.hashed, r.nets = nil, nil, nil
+	if len(r.Overrides) == 0 {
+		return nil
+	}
+	if r.Key == "global" {
+		return fmt.Errorf("config: rule %q: overrides need a per-client key (ip or header:<Name>)", r.Name)
+	}
+	r.exact = map[string]*Override{}
+	r.hashed = map[[sha256.Size]byte]*Override{}
+	names := map[string]bool{}
+	owner := map[string]string{} // canonical client entry -> override name
+	var errs []error
+	for i := range r.Overrides {
+		ov := &r.Overrides[i]
+		if err := r.buildOverride(ov, names, owner); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Rule) buildOverride(ov *Override, names map[string]bool, owner map[string]string) error {
+	where := fmt.Sprintf("config: rule %q: override %q", r.Name, ov.Name)
+	switch {
+	case ov.Name == "":
+		return fmt.Errorf("config: rule %q: override name is required", r.Name)
+	case strings.ContainsAny(ov.Name, "{}:@ \t"):
+		return fmt.Errorf("%s: name must not contain spaces or any of {}:@", where)
+	case names[ov.Name]:
+		return fmt.Errorf("%s: duplicate name", where)
+	case len(ov.Clients) == 0:
+		return fmt.Errorf("%s: clients must list at least one client", where)
+	}
+	names[ov.Name] = true
+
+	eff := *r
+	eff.Overrides, eff.exact, eff.hashed, eff.nets = nil, nil, nil, nil
+	if ov.Exempt {
+		if ov.Limit != 0 || ov.Window != 0 || ov.Burst != 0 {
+			return fmt.Errorf("%s: an exempt override takes no limit, window or burst", where)
+		}
+	} else {
+		eff.Limit, eff.Burst = ov.Limit, ov.Burst
+		if ov.Window != 0 {
+			eff.Window = ov.Window
+		}
+		if err := eff.Limiter().Validate(); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+		if eff.Cost > eff.Limiter().Capacity() {
+			return fmt.Errorf("%s: the rule's cost %d exceeds the override's capacity", where, eff.Cost)
+		}
+	}
+	ov.rule, ov.bucket = &eff, r.Name+"@"+ov.Name
+
+	for _, c := range ov.Clients {
+		canon, err := r.indexClient(ov, strings.TrimSpace(c))
+		if err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+		if prev, dup := owner[canon]; dup {
+			return fmt.Errorf("%s: client %q is already listed in override %q", where, redact(c), prev)
+		}
+		owner[canon] = ov.Name
+	}
 	return nil
+}
+
+// indexClient adds one clients entry to the rule's lookup tables and returns
+// its canonical form, used to reject a client listed twice.
+func (r *Rule) indexClient(ov *Override, c string) (string, error) {
+	if c == "" {
+		return "", errors.New("empty client entry")
+	}
+	if len(c) >= 7 && strings.EqualFold(c[:7], "sha256:") {
+		b, err := hex.DecodeString(c[7:])
+		if err != nil || len(b) != sha256.Size {
+			return "", errors.New("sha256: entries need 64 hex digits")
+		}
+		sum := [sha256.Size]byte(b)
+		r.hashed[sum] = ov
+		return "sha256:" + hex.EncodeToString(b), nil
+	}
+	if r.Key != "ip" {
+		r.exact[c] = ov
+		return hashHex(c), nil
+	}
+	var p netip.Prefix
+	if strings.Contains(c, "/") {
+		var err error
+		if p, err = netip.ParsePrefix(c); err != nil {
+			return "", fmt.Errorf("invalid CIDR %q", c)
+		}
+		p = p.Masked()
+	} else {
+		a, err := netip.ParseAddr(c)
+		if err != nil {
+			return "", fmt.Errorf("%q is not an IP address or CIDR (the rule is keyed by ip)", c)
+		}
+		p = netip.PrefixFrom(a, a.BitLen())
+	}
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	r.nets = append(r.nets, prefixOverride{prefix: p, ov: ov})
+	if p.IsSingleIP() {
+		return hashHex(p.Addr().String()), nil
+	}
+	return p.String(), nil
+}
+
+func hashHex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// redact shortens a client entry for error messages, so a rejected rules
+// file does not print a full API key into logs.
+func redact(c string) string {
+	if len(c) <= 8 || strings.ContainsAny(c, "./:") {
+		return c
+	}
+	return c[:4] + "…"
 }
 
 // RedisMode is the Redis deployment the limiter talks to.

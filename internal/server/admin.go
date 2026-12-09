@@ -16,16 +16,28 @@ type snapshotter interface {
 }
 
 type ruleView struct {
-	Name       string   `json:"name,omitempty"`
-	PathPrefix string   `json:"path_prefix,omitempty"`
-	Methods    []string `json:"methods,omitempty"`
-	Algorithm  string   `json:"algorithm"`
-	Limit      int64    `json:"limit"`
-	Window     string   `json:"window"`
-	Burst      int64    `json:"burst,omitempty"`
-	Key        string   `json:"key"`
-	Cost       int64    `json:"cost"`
-	Shadow     bool     `json:"shadow,omitempty"`
+	Name       string         `json:"name,omitempty"`
+	PathPrefix string         `json:"path_prefix,omitempty"`
+	Methods    []string       `json:"methods,omitempty"`
+	Algorithm  string         `json:"algorithm"`
+	Limit      int64          `json:"limit"`
+	Window     string         `json:"window"`
+	Burst      int64          `json:"burst,omitempty"`
+	Key        string         `json:"key"`
+	Cost       int64          `json:"cost"`
+	Shadow     bool           `json:"shadow,omitempty"`
+	Overrides  []overrideView `json:"overrides,omitempty"`
+}
+
+// overrideView shows how many clients an override lists, never which: the
+// entries are often API keys.
+type overrideView struct {
+	Name    string `json:"name"`
+	Clients int    `json:"clients"`
+	Exempt  bool   `json:"exempt,omitempty"`
+	Limit   int64  `json:"limit,omitempty"`
+	Window  string `json:"window,omitempty"`
+	Burst   int64  `json:"burst,omitempty"`
 }
 
 type rulesView struct {
@@ -38,11 +50,19 @@ type rulesView struct {
 }
 
 func viewRule(r config.Rule) ruleView {
-	return ruleView{
+	v := ruleView{
 		Name: r.Name, PathPrefix: r.PathPrefix, Methods: r.Methods,
 		Algorithm: string(r.Algorithm), Limit: r.Limit, Window: r.Window.String(),
 		Burst: r.Burst, Key: r.Key, Cost: r.Cost, Shadow: r.Shadow,
 	}
+	for _, ov := range r.Overrides {
+		ovv := overrideView{Name: ov.Name, Clients: len(ov.Clients), Exempt: ov.Exempt}
+		if eff := ov.Effective(); !ov.Exempt && eff != nil {
+			ovv.Limit, ovv.Window, ovv.Burst = eff.Limit, eff.Window.String(), eff.Burst
+		}
+		v.Overrides = append(v.Overrides, ovv)
+	}
+	return v
 }
 
 func viewRules(src config.Source) rulesView {

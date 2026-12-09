@@ -255,6 +255,8 @@ func FuzzParseRules(f *testing.F) {
 	f.Add([]byte("rules: [{name: a, algorithm: sliding_window_counter, limit: 1, window: 1ms, key: 'header:X'}]"))
 	f.Add([]byte("rules: [{name: a}, {name: a}]"))
 	f.Add([]byte("{"))
+	f.Add([]byte("rules: [{name: a, limit: 5, window: 1m, cost: 2, key: 'header:K', overrides: [{name: p, clients: [k1, k2], limit: 50, window: 1s, burst: 9}, {name: x, clients: [k3], exempt: true}]}]"))
+	f.Add([]byte("default: {limit: 1, window: 1s, overrides: [{name: o, clients: [10.0.0.0/8, 10.1.2.3, '::1'], limit: 7}]}"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		rs, err := ParseRules(data)
 		if err != nil {
@@ -291,6 +293,22 @@ func FuzzParseRules(f *testing.F) {
 			}
 			if lr := rs.LocalRule(r); lr.Validate() != nil || r.Cost > lr.Capacity() {
 				t.Fatalf("local rule unusable: %+v (cost %d)", lr, r.Cost)
+			}
+			for j := range r.Overrides {
+				ov := &r.Overrides[j]
+				e := ov.Effective()
+				if e == nil || e.Name != r.Name || e.Algorithm != r.Algorithm || e.Cost != r.Cost {
+					t.Fatalf("override %q: bad effective rule %+v", ov.Name, e)
+				}
+				if ov.Exempt {
+					continue
+				}
+				if err := e.Limiter().Validate(); err != nil || e.Cost > e.Limiter().Capacity() {
+					t.Fatalf("accepted unusable override %q: %+v", ov.Name, e)
+				}
+				if lr := rs.LocalRule(e); lr.Validate() != nil || e.Cost > lr.Capacity() {
+					t.Fatalf("override %q: local rule unusable: %+v", ov.Name, lr)
+				}
 			}
 		}
 	})

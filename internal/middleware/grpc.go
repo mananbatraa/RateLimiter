@@ -89,24 +89,27 @@ func (opts Options) checkRPC(ctx context.Context, fullMethod string, setHeader f
 
 	d := opts.decide(ctx, rules, rule, clientKey)
 	switch {
+	case d.exempt:
+		record(opts.Metrics, rule, d.tier, "exempt")
+		return nil
 	case d.err != nil && rules.FailurePolicy == config.FailClosed:
-		record(opts.Metrics, rule, "error_rejected")
+		record(opts.Metrics, rule, d.tier, "error_rejected")
 		setHeader(metadata.Pairs("retry-after", "1"))
 		return withDetails(status.New(codes.Unavailable, "rate limiter is unavailable, try again shortly"),
 			time.Second, "LIMITER_UNAVAILABLE", rule.Name)
 	case d.err != nil:
-		record(opts.Metrics, rule, "error_allowed")
+		record(opts.Metrics, rule, d.tier, "error_allowed")
 		return nil
 	case !d.res.Allowed:
 		md := rateLimitMD(d.res, d.rule)
 		md.Set("retry-after", strconv.FormatInt(ceilSeconds(d.res.RetryAfter), 10))
 		setHeader(md)
-		record(opts.Metrics, rule, d.prefix+"limited")
+		record(opts.Metrics, rule, d.tier, d.prefix+"limited")
 		return withDetails(status.New(codes.ResourceExhausted, "too many requests"),
 			d.res.RetryAfter, "RATE_LIMITED", rule.Name)
 	default:
 		setHeader(rateLimitMD(d.res, d.rule))
-		record(opts.Metrics, rule, d.prefix+"allowed")
+		record(opts.Metrics, rule, d.tier, d.prefix+"allowed")
 		return nil
 	}
 }

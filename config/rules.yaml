@@ -27,6 +27,17 @@ rules:
     window: 1m
     cost: 5
     key: header:X-API-Key
+    # Per-client overrides: listed keys get their own limits in a bucket of
+    # their own. Entries are a key, "sha256:<hex>" of a key (so the secret
+    # never sits in this file) or, on ip-keyed rules, an IP or CIDR.
+    overrides:
+      - name: pro                 # 10x the budget; algorithm and cost stay
+        clients:
+          - sha256:1fbfd5e2a34698deb796eb78add256a067ec065519b8329b1eb85f5e2ef906d4 # demo-pro-key
+        limit: 1000
+      - name: internal            # never limited, never touches Redis
+        clients: [demo-internal-key]
+        exempt: true
 
   # Shadow trial: would a per-IP cap on search catch key sharing? Counted as
   # ratelimiter_decisions_total{rule="search-ip-trial",outcome="shadow_limited"}
