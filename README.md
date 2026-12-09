@@ -10,12 +10,13 @@ It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`),
 - **Standard headers:** `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` and `RateLimit-Policy` (IETF draft), plus `Retry-After` on `429`.
 - **Graceful degradation:** if Redis is down, fail open (serve traffic), fail closed (`503`), or fail **local**: keep limiting with an in-process limiter on each replica that makes the same decisions as the Lua scripts. A circuit breaker stops paying the Redis timeout on every request during an outage.
 - **gRPC too:** unary and stream server interceptors share the rules file, limiters, failure policy, shadow rules and metrics with the HTTP middleware. Limited calls fail with `RESOURCE_EXHAUSTED` carrying standard `RetryInfo` and `ErrorInfo` details, and `ratelimit-*` / `retry-after` arrive as response metadata.
+- **Per-client tiers and allowlists:** `overrides` give listed API keys, IPs or CIDR ranges their own limits (a pricing tier, a partner quota) in a bucket of their own, or exempt them entirely. Keys can be listed as SHA-256 hashes so secrets stay out of the rules file; lookup is a map hit, 13 ns with 10,000 keys listed and no allocations.
 - **Shadow rules:** mark a rule `shadow: true` to run a candidate limit on live traffic next to the one in force. Would-be rejections are counted and logged, but never enforced.
 - **Any Redis topology:** standalone, Sentinel (follows failovers) or Cluster (`REDIS_MODE`). Keys carry a hash tag, so every Lua script stays on one slot; integration tests check exact limits on a 3-master cluster and across a live Sentinel failover.
 - **Hot reload:** edit `rules.yaml` and send `SIGHUP` (or let it poll). Invalid edits are rejected and the last good rules stay in force.
 - **Observability:** Prometheus metrics for decisions, latency, backend errors, breaker state and reloads, a provisioned Grafana dashboard, `/healthz`, `/readyz`, and a token-protected `/admin/rules` that shows the rules in force and the hash of the file they came from.
 - **Load tested:** k6 against two replicas lets through 319 of 6,000 requests where the configured limit allows 320, with p99 under 1.5 ms; with Redis stopped mid-run the local fallback holds the same ~11 req/s and no request fails (see [Load test results](#load-test-results)).
-- **Tested:** 148 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
+- **Tested:** 185 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
 
 ## Architecture
 
@@ -119,6 +120,8 @@ for i in $(seq 25); do curl -s -o /dev/null -w "%{http_code} " localhost:8081/ap
 # 200 x20 (burst) ... then 429
 
 curl -i -X POST localhost:8082/api/login     # sliding window log: 5/min per IP, shared across replicas
+curl -si localhost:8081/api/search -H 'X-API-Key: k1' | grep RateLimit-Limit            # 100 (free)
+curl -si localhost:8081/api/search -H 'X-API-Key: demo-pro-key' | grep RateLimit-Limit  # 1000 (pro tier override)
 curl localhost:8081/metrics | grep ratelimiter_
 open http://localhost:3000                   # Grafana: the RateLimiter dashboard is the home page
 
@@ -179,6 +182,51 @@ The rules file is validated strictly on startup and on every reload. Unknown fie
 | `BREAKER_COOLDOWN` | `1s` | How long the breaker stays open before a trial request |
 | `ADMIN_TOKEN` | – (endpoint off) | Bearer token for `GET /admin/rules` |
 
+## Per-client overrides (tiers)
+
+One limit per route is rarely enough: paying customers buy more, a partner negotiates a quota, and your own health checker or batch job should never be throttled. Any rule (or the default) can carry `overrides`:
+
+```yaml
+rules:
+  - name: search
+    path_prefix: /api/search
+    algorithm: sliding_window_counter
+    limit: 100
+    window: 1m
+    cost: 5
+    key: header:X-API-Key
+    overrides:
+      - name: pro
+        clients:
+          - sha256:6c1f...e2      # SHA-256 of the key: the secret never sits in the file
+          - partner-key-123       # or the key itself
+        limit: 1000               # window defaults to the rule's (1m)
+      - name: internal
+        clients: [batch-job-key]
+        exempt: true
+default:
+  limit: 10
+  window: 1s
+  burst: 20
+  overrides:
+    - name: office
+      clients: [10.0.0.0/8, "2001:db8::/32", 192.0.2.10]
+      limit: 100
+```
+
+| | Behaviour |
+|---|---|
+| Limits | `limit`, `window` and `burst` replace the rule's. `window` is inherited when unset; `burst` is not (unset, it equals `limit`, so raising a limit never leaves a smaller burst behind). Algorithm and `cost` stay the rule's. |
+| Buckets | An override counts in a bucket of its own (Redis key `rl:{search@pro:<client>}`), so moving a client between tiers starts it on a fresh budget instead of judging it by the old one. |
+| Exempt | `exempt: true` skips the limiter entirely: no Redis call, no `RateLimit-*` headers, and it passes even under `failure_policy: closed` while Redis is down. |
+| Matching | Exact keys and `sha256:` hashes are map lookups. On `key: ip` rules, entries are addresses or CIDRs; the most specific prefix wins and a single address beats any range; IPv4-mapped IPv6 clients match their IPv4 entries. |
+| Validation | Strict, like the rest of the file: names are unique per rule, a client may appear in only one override of a rule (a key and its hash count as the same client), CIDRs only on ip-keyed rules, no overrides on `global` rules, and the rule's cost must fit the override's capacity. Error messages truncate keys so a rejected reload does not print a secret to the logs. |
+| Failure policy | Under `local`, the override's limits are scaled by `local_replicas` exactly like the rule's. |
+| gRPC, shadow rules | Both honour overrides; a shadow rule with an exempt override records `shadow_exempt`. |
+| Visibility | `ratelimiter_tier_decisions_total{rule,tier,outcome}` counts decisions per override (they are in `decisions_total` under the rule's name too), and `/admin/rules` lists each override's limits and how many clients it names, never the clients themselves. |
+
+Hash a key with `printf %s "$KEY" | sha256sum`. Overrides hot-reload with the rest of the file, so upgrading a customer is an edit and a `SIGHUP`. `BenchmarkResolve` in `internal/config` measures the lookup: 3 ns with no overrides, 11 ns with 100 keys, 14 ns with 10,000, 65 ns for an IP against 9 CIDRs, all without allocating.
+
 ## Using it as a library
 
 ```go
@@ -209,11 +257,12 @@ srv := grpc.NewServer(
 
 | Metric | Type | Labels |
 |---|---|---|
-| `ratelimiter_decisions_total` | counter | `rule`, `algorithm`, `outcome` (`allowed`, `limited`, `fallback_allowed`, `fallback_limited`, `error_allowed`, `error_rejected`; shadow rules: `shadow_allowed`, `shadow_limited`, `shadow_error` and the `fallback_` forms) |
+| `ratelimiter_decisions_total` | counter | `rule`, `algorithm`, `outcome` (`allowed`, `limited`, `fallback_allowed`, `fallback_limited`, `error_allowed`, `error_rejected`, `exempt`; shadow rules: `shadow_allowed`, `shadow_limited`, `shadow_error` and the `fallback_` forms) |
 | `ratelimiter_decision_duration_seconds` | histogram | `rule`, `algorithm` |
 | `ratelimiter_backend_errors_total` | counter | `rule` |
 | `ratelimiter_breaker_open` | gauge | – |
 | `ratelimiter_rule_reloads_total` | counter | `result` (`reloaded`, `unchanged`, `rejected`) |
+| `ratelimiter_tier_decisions_total` | counter | `rule`, `tier`, `outcome` (decisions made under a per-client override; exempt clients record `exempt`) |
 
 The Grafana dashboard ([`deploy/grafana/dashboards/ratelimiter.json`](deploy/grafana/dashboards/ratelimiter.json)) is provisioned automatically by docker-compose: decision rate, limited %, p50/p99 latency, decisions by outcome, limited by rule, backend errors with breaker state, reloads, and for each shadow rule the share of its traffic it would have limited.
 

@@ -68,7 +68,16 @@ Build window: Nov 18–19, 2026 (scheduled runs at 10:40 AM, 4:40 PM and 10:40 P
 - `decide` now takes a context instead of an `*http.Request`, so both protocols share it.
 - 10 new tests (12 cases) over a real gRPC connection on bufconn with the health service: limits + details, service prefix + default, methods list, metadata keys, TrustProxy, open/closed/local failure policy, shadow rules, streams. Middleware coverage 99.3%.
 
+### Dec 9, 1:20 PM
+- Per-client overrides (tiers and allowlists): any rule or the default takes `overrides`, each with a name, `clients` (exact keys, `sha256:<hex>` hashes so secrets stay out of the file, or IPs/CIDRs on ip-keyed rules) and either its own `limit`/`window`/`burst` or `exempt: true`. `Rule.Resolve` (internal/config) picks the override: map lookups for keys/hashes, most specific prefix for CIDRs, single address beats ranges, IPv4-mapped IPv6 unmapped. Built once at parse time, validated strictly (unique names, a client in one override only incl. key vs its hash, CIDRs only on ip rules, none on global rules, cost fits capacity), secrets truncated in errors.
+- Overrides count in their own bucket (`<rule>@<tier>`); exempt clients skip the limiter (no Redis call, pass even fail-closed during an outage); local fallback scales the tier's limit. HTTP, gRPC and shadow rules all go through `decide`, which now resolves the override.
+- New metric `ratelimiter_tier_decisions_total{rule,tier,outcome}`, new outcomes `exempt` / `shadow_exempt`. `/admin/rules` shows each override's limits and client count, never the clients.
+- `BenchmarkResolve`: 3 ns (no overrides), 11 ns (100 keys), 14 ns (10k keys), 65 ns (IP vs 9 CIDRs), 0 allocs.
+- Shipped `config/rules.yaml`: `search` has a `pro` tier (hashed demo-pro-key) and an exempt internal key. FuzzParseRules seeds + invariants extended to overrides.
+- 185 test cases (182 run locally + 3 topology tests in CI), golangci-lint 0 issues.
+
 ## Next steps
 The build window for this project has ended (the next slot moves to secure-auth-file-share). Ideas if it is picked up again:
 1. A Helm chart or Kubernetes manifests with the rules file as a ConfigMap (hot reload already handles symlink swaps).
 2. Optional `WAIT`-after-write mode for a hard ceiling during Sentinel failover (see README "Failover behaviour").
+3. Grafana panel for `ratelimiter_tier_decisions_total` (limited % per tier); overrides loaded from a separate file or Redis so tiers can change without touching the rules file.
