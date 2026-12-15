@@ -348,7 +348,7 @@ The `kubernetes` CI job (`scripts/kind-up.sh`, `scripts/kind-e2e.sh`) runs on a 
 
 1. `helm test`: requests through the Service are limited (`429`) once the default burst is spent.
 2. Two pods, one limit: 3 logins on pod A and 3 on pod B give `200 200 200 200 200 429`.
-3. `helm upgrade --set-file rules.content=...` adds a rule; both pods report the new file's SHA-256 on `/admin/rules`, the new 1/min limit is shared by both pods, and the pod UIDs and restart counts are unchanged.
+3. `helm upgrade --set-file rules.content=...` adds a rule; both pods report the new file's SHA-256 on `/admin/rules` (85 s after the upgrade on the first CI run, almost all of it kubelet's ConfigMap sync delay; the app's own poll is 2 s there), the new 1/min limit is shared by both pods, and the pod UIDs and restart counts are unchanged.
 4. Redis scaled to 0: `/readyz` answers `503`, but both endpoints stay ready behind the Service, and each pod's local fallback enforces login at 5 / 2 replicas = 2 per minute.
 5. Redis back: `/readyz` recovers with no restart.
 

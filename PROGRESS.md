@@ -76,8 +76,15 @@ Build window: Nov 18–19, 2026 (scheduled runs at 10:40 AM, 4:40 PM and 10:40 P
 - Shipped `config/rules.yaml`: `search` has a `pro` tier (hashed demo-pro-key) and an exempt internal key. FuzzParseRules seeds + invariants extended to overrides.
 - 185 test cases (182 run locally + 3 topology tests in CI), golangci-lint 0 issues.
 
+### Dec 15, 1:20 PM
+- Helm chart `deploy/helm/ratelimiter`: limiter Deployment (restricted security context, startup/liveness/readiness probes, preStop sleep, topology spread), Service, rules ConfigMap, Secret (admin token / Redis password, or existing Secrets), optional bundled in-memory Redis, PDB, optional HPA and ServiceMonitor, `values.schema.json`, `helm test`.
+- Design points: rules ConfigMap mounted as a directory with no checksum annotation, so `helm upgrade` changes rules with no rollout (hot reload picks up kubelet's symlink swap); `local_replicas` prepended from `replicaCount` (HPA `maxReplicas` when autoscaling) unless the content sets it, keeping the rules as a string so comments and large ints survive; readiness on `/healthz` because `/readyz` fails for every pod at once during a Redis outage and would empty the Service (`readiness.checkRedis` opt-in). Limiter selectors carry `app.kubernetes.io/component: limiter` so they never select the bundled Redis.
+- `internal/config/chart_test.go`: the chart's default rules (as rendered) and the kind test's rules parse; the local_replicas regex matches the template's.
+- CI `helm` job: `helm lint --strict` + `scripts/helm-check.sh` (5 value sets through kubeconform 1.33 incl. the ServiceMonitor CRD, rendered checks, 5 schema rejections). CI `kubernetes` job on kind (`scripts/kind-up.sh`, `scripts/kind-e2e.sh`): helm test, shared limit across 2 pods (200x5 then 429), helm upgrade reload with same pod UIDs and 0 restarts (85 s, kubelet sync), Redis scaled to 0 keeps 2 ready endpoints with local fallback 200 200 429, /readyz recovers. `make helm-check kind-up kind-e2e kind-down`.
+- Sandbox note: installing helm/kubeconform locally was blocked this run, so the chart was developed against CI on a draft PR.
+
 ## Next steps
 The build window for this project has ended (the next slot moves to secure-auth-file-share). Ideas if it is picked up again:
-1. A Helm chart or Kubernetes manifests with the rules file as a ConfigMap (hot reload already handles symlink swaps).
+1. Publish the image to GHCR on tags and the chart as an OCI artifact, so `helm install` works without a local build.
 2. Optional `WAIT`-after-write mode for a hard ceiling during Sentinel failover (see README "Failover behaviour").
 3. Grafana panel for `ratelimiter_tier_decisions_total` (limited % per tier); overrides loaded from a separate file or Redis so tiers can change without touching the rules file.
