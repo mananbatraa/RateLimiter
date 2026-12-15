@@ -14,6 +14,7 @@ It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`),
 - **Shadow rules:** mark a rule `shadow: true` to run a candidate limit on live traffic next to the one in force. Would-be rejections are counted and logged, but never enforced.
 - **Any Redis topology:** standalone, Sentinel (follows failovers) or Cluster (`REDIS_MODE`). Keys carry a hash tag, so every Lua script stays on one slot; integration tests check exact limits on a 3-master cluster and across a live Sentinel failover.
 - **Hot reload:** edit `rules.yaml` and send `SIGHUP` (or let it poll). Invalid edits are rejected and the last good rules stay in force.
+- **Kubernetes:** a Helm chart (`deploy/helm/ratelimiter`) mounts the rules from a ConfigMap so `helm upgrade` changes limits with no pod restart, derives `local_replicas` from the replica count (or HPA maximum), and keeps pods Ready through a Redis outage so the fallback can do its job. CI installs it on kind and proves all three.
 - **Observability:** Prometheus metrics for decisions, latency, backend errors, breaker state and reloads, a provisioned Grafana dashboard, `/healthz`, `/readyz`, and a token-protected `/admin/rules` that shows the rules in force and the hash of the file they came from.
 - **Load tested:** k6 against two replicas lets through 319 of 6,000 requests where the configured limit allows 320, with p99 under 1.5 ms; with Redis stopped mid-run the local fallback holds the same ~11 req/s and no request fails (see [Load test results](#load-test-results)).
 - **Tested:** 185 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
@@ -320,6 +321,39 @@ On a cluster each key's hash tag (`rl:{rule:client}:tb`) pins it to one slot, so
 
 The trade-off is Redis's asynchronous replication. Until Sentinel demotes the old master, it can still accept writes, and those are lost when it resyncs as a replica; increments the replica had not yet received when it was promoted are lost too. So during a failover a client can briefly get a few more requests than its limit, never fewer. For an API rate limiter that is the right side to err on: no request is wrongly rejected and the limit is exact again as soon as the switch settles. (If a hard ceiling mattered more than availability, `WAIT` after each write would close most of the gap at the cost of a second round trip.)
 
+## Kubernetes (Helm)
+
+[`deploy/helm/ratelimiter`](deploy/helm/ratelimiter) deploys the limiter with a rules ConfigMap, an optional bundled Redis for demos, a PodDisruptionBudget, optional HPA and Prometheus Operator `ServiceMonitor`, and a restricted security context (non-root, read-only root filesystem, no capabilities, seccomp `RuntimeDefault`). `values.schema.json` rejects bad values at install time (an external Redis without an address, Sentinel without a master name, a reload interval that is not a duration).
+
+```bash
+make kind-up    # kind cluster, image built and loaded, chart installed: 2 replicas + Redis
+make kind-e2e   # the checks CI runs (below)
+
+# Production-style: your own Sentinel, secrets from existing Secrets, autoscaling.
+helm install rl deploy/helm/ratelimiter \
+  --set redis.bundled=false --set redis.mode=sentinel \
+  --set redis.addr='sentinel-0:26379\,sentinel-1:26379\,sentinel-2:26379' --set redis.masterName=mymaster \
+  --set redis.existingSecret=redis-auth --set adminToken.existingSecret=rl-admin \
+  --set autoscaling.enabled=true --set autoscaling.maxReplicas=12 --set serviceMonitor.enabled=true \
+  --set-file rules.content=my-rules.yaml   # leave local_replicas out and the chart fills it in
+```
+
+Three choices in the chart are deliberate, and the kind job tests each one:
+
+- **Rules change without a restart.** The ConfigMap is mounted as a directory, never with `subPath` (kubelet does not update `subPath` files, so hot reload would silently stop), and its checksum is *not* a pod annotation, so `helm upgrade` with new rules does not roll the Deployment. Kubelet swaps the file's symlink, the app's SHA-256 poll (`rules.reloadInterval`) picks it up, and every pod enforces the new rules with its windows intact. Secrets are env vars read at start, so their checksum *is* an annotation and a change rolls the pods.
+- **`local_replicas` follows the replica count.** When `rules.content` does not set it, the chart prepends `local_replicas: <replicaCount>` (or `autoscaling.maxReplicas` with the HPA on, the conservative choice: the fleet never exceeds the limit during an outage, and smaller fleets err toward stricter). The content is kept as a string rather than round-tripped through YAML, so comments survive and large integers never become floats. A Go test parses the chart's default rules exactly as rendered, so a bad edit to `values.yaml` fails `go test`.
+- **Readiness does not depend on Redis.** `/readyz` fails while Redis is unreachable, and every pod shares that Redis, so a readiness probe on it would mark *all* pods unready at once: the Service would empty, an outage of the limiter's state store would become an outage of the API it protects, and the `open`/`local` failure policies would never see a request. The chart probes `/healthz` for readiness; `readiness.checkRedis: true` switches to `/readyz` for `failure_policy: closed` setups that would rather fail over at the load balancer.
+
+The `kubernetes` CI job (`scripts/kind-up.sh`, `scripts/kind-e2e.sh`) runs on a real kind cluster:
+
+1. `helm test`: requests through the Service are limited (`429`) once the default burst is spent.
+2. Two pods, one limit: 3 logins on pod A and 3 on pod B give `200 200 200 200 200 429`.
+3. `helm upgrade --set-file rules.content=...` adds a rule; both pods report the new file's SHA-256 on `/admin/rules`, the new 1/min limit is shared by both pods, and the pod UIDs and restart counts are unchanged.
+4. Redis scaled to 0: `/readyz` answers `503`, but both endpoints stay ready behind the Service, and each pod's local fallback enforces login at 5 / 2 replicas = 2 per minute.
+5. Redis back: `/readyz` recovers with no restart.
+
+The `helm` job runs `helm lint --strict` and `scripts/helm-check.sh`, which renders the chart with default, production-style (Sentinel, HPA, ServiceMonitor, existing Secrets), custom-rules and existing-ConfigMap values, validates every manifest with kubeconform against the Kubernetes 1.33 schemas (and the ServiceMonitor CRD), checks the rendered readiness path, `local_replicas`, selectors and Secret contents, and checks that the schema rejects bad values.
+
 ## Testing
 
 ```bash
@@ -331,6 +365,8 @@ make lint          # gofmt, go vet, golangci-lint (gosec, errorlint, revive, goc
 make load          # k6: 200 req/s across both replicas, checks shared limit + p99 < 50ms
 make load-outage   # k6: 100 req/s for 60s, Redis stopped from 20s to 40s
 make topologies    # local Redis Cluster (3 masters) + Sentinel, then the topology tests
+make helm-check    # helm lint + render every value set, kubeconform, schema rejections
+make kind-up kind-e2e  # chart on a kind cluster + the Kubernetes end-to-end checks
 ```
 
 The topology tests (`cmd/ratelimiter/topology_integration_test.go`) start the real app with `REDIS_MODE=cluster` and `sentinel`, fire 20 concurrent requests per client for 24 clients on each algorithm with `failure_policy: closed`, and require exactly 3 through per client and no `503`s. On the cluster they also check the keys ended up on more than one master; on Sentinel, a third test promotes the replica mid-run (see Failover behaviour above). `scripts/redis-topologies.sh up` starts the cluster and a Sentinel-watched master + replica from `redis-server` and prints the variables to export.
@@ -345,7 +381,7 @@ The property tests (`internal/limiter/property_test.go`) generate random traffic
 - token bucket: any interval of length `d` admits at most `burst + rate·d`;
 - sliding window counter: no fixed window admits more than `limit`, so no sliding window admits more than `2·limit`.
 
-CI runs golangci-lint, `gofmt`, `go vet`, unit tests with `-race`, a 15 s fuzz smoke run, integration tests against a Redis service container, the topology tests against a Redis Cluster and Sentinel, and a Docker build.
+CI runs golangci-lint, `gofmt`, `go vet`, unit tests with `-race`, a 15 s fuzz smoke run, integration tests against a Redis service container, the topology tests against a Redis Cluster and Sentinel, a Docker build, the Helm chart checks, and the chart's end-to-end test on kind.
 
 ### Benchmarks
 
@@ -394,10 +430,11 @@ internal/config/      YAML rules + env settings, strict validation, hot-reload s
 internal/middleware/  net/http middleware and gRPC interceptors: rule matching, client keys, headers, failure policy
 internal/metrics/     Prometheus collectors
 internal/server/      routes: /healthz, /readyz, /metrics, /admin/rules, demo API or reverse proxy
-scripts/              redis-topologies.sh: throwaway Redis Cluster + Sentinel for the topology tests
+scripts/              redis-topologies.sh (Cluster + Sentinel for topology tests); kind-up/kind-e2e/helm-check for the chart
 loadtest/             k6 scenarios: shared limit across replicas, Redis outage (+ outage.sh driver)
 docs/                 dashboard screenshot
 deploy/               Prometheus scrape config, Grafana provisioning + dashboard
+deploy/helm/          Helm chart (ratelimiter/) and the kind test's values + rules (ci/)
 ```
 
 ## License
