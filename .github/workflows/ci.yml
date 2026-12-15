@@ -61,3 +61,44 @@ jobs:
         run: scripts/redis-topologies.sh up | sed 's/^export //; s/ /\n/g' >> "$GITHUB_ENV"
       - name: topology tests
         run: go test -race -tags integration -run 'Topology|Failover' -v ./cmd/ratelimiter/
+
+  helm:
+    # Static checks of the chart: lint, schema, and every rendered variant
+    # validated against the Kubernetes API schemas.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v4
+      - name: install kubeconform
+        run: go install github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0
+      - name: helm lint
+        run: helm lint --strict --kube-version 1.33.0 deploy/helm/ratelimiter -f deploy/helm/ci/kind-values.yaml
+      - name: render and validate
+        run: scripts/helm-check.sh
+
+  kubernetes:
+    # The chart on a real cluster: shared limits across pods, rules changed by
+    # `helm upgrade` without a restart, and pods kept Ready through a Redis
+    # outage so the local fallback keeps limiting.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: ratelimiter
+          wait: 120s
+      - name: build, load and install
+        run: scripts/kind-up.sh
+      - name: end-to-end checks
+        run: scripts/kind-e2e.sh
+      - name: diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods,endpointslices,configmaps -A -o wide
+          kubectl get events -A --sort-by=.lastTimestamp | tail -40
+          kubectl -n ratelimiter logs -l app.kubernetes.io/component=limiter --tail=80 --prefix || true

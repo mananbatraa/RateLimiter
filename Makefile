@@ -1,4 +1,4 @@
-.PHONY: test integration topologies bench fuzz lint run up down load load-outage
+.PHONY: test integration topologies bench fuzz lint run up down load load-outage helm-check kind-up kind-e2e kind-down
 
 test:
 	go test -race -cover ./...
@@ -36,3 +36,18 @@ load:
 
 load-outage:
 	./loadtest/outage.sh
+
+# Kubernetes: chart checks (helm + kubeconform), then a kind cluster with the
+# chart installed and the end-to-end checks CI runs.
+helm-check:
+	helm lint --strict --kube-version 1.33.0 deploy/helm/ratelimiter -f deploy/helm/ci/kind-values.yaml
+	scripts/helm-check.sh
+
+kind-up:
+	scripts/kind-up.sh
+
+kind-e2e:
+	scripts/kind-e2e.sh
+
+kind-down:
+	kind delete cluster --name ratelimiter
