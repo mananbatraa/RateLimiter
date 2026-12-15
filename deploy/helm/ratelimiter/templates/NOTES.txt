@@ -1,0 +1,12 @@
+{{ include "ratelimiter.fullname" . }} is running {{ include "ratelimiter.replicas" . }} replica(s){{ if .Values.autoscaling.enabled }} (HPA {{ .Values.autoscaling.minReplicas }}-{{ .Values.autoscaling.maxReplicas }}){{ end }} against Redis at {{ include "ratelimiter.redisAddr" . }}{{ if .Values.redis.bundled }} (bundled, in-memory){{ end }}.
+
+Try it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ratelimiter.fullname" . }} 8080:{{ .Values.service.port }}
+  for i in $(seq 25); do curl -s -o /dev/null -w "%{http_code} " localhost:8080/api/hello; done
+
+Change limits without restarting pods: edit rules.content and `helm upgrade`.
+Kubelet refreshes the mounted file within about a minute and each pod reloads
+it (every {{ .Values.rules.reloadInterval }}); `ratelimiter_rule_reloads_total` counts it.
+{{- if or .Values.adminToken.value .Values.adminToken.existingSecret }}
+Check what a pod enforces: curl -H "Authorization: Bearer $ADMIN_TOKEN" localhost:8080/admin/rules
+{{- end }}

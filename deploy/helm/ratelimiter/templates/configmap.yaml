@@ -1,0 +1,11 @@
+{{- if not .Values.rules.existingConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ratelimiter.fullname" . }}-rules
+  labels:
+    {{- include "ratelimiter.labels" . | nindent 4 }}
+data:
+  rules.yaml: |
+    {{- include "ratelimiter.rules" . | nindent 4 }}
+{{- end }}

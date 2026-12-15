@@ -1,0 +1,138 @@
+# Default values for the ratelimiter chart.
+# Every key is documented in values.schema.json, which `helm install` checks.
+
+replicaCount: 2
+
+image:
+  repository: ratelimiter
+  # Defaults to the chart's appVersion. scripts/kind-up.sh builds and loads
+  # ratelimiter:kind into a local kind cluster.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Rules file, mounted from a ConfigMap as a directory (not subPath) so that
+# kubelet's atomic symlink swap reaches the pod and the app's SHA-256 polling
+# reloads it in place: `helm upgrade` with new rules changes limits without
+# restarting a single pod.
+rules:
+  # Poll interval for the rules file. Kubelet refreshes ConfigMap volumes
+  # within about a minute; this only bounds the extra delay on top.
+  reloadInterval: 10s
+  # Mount this existing ConfigMap (key rules.yaml) instead of `content`.
+  existingConfigMap: ""
+  # local_replicas is filled in from the replica count (autoscaling.maxReplicas
+  # with the HPA on) unless `content` sets it, so the local fallback divides
+  # limits by the number of pods that really share them.
+  content: |
+    # First matching rule wins; `default` covers everything else.
+    failure_policy: local   # open | closed | local
+    rules:
+      - name: login
+        path_prefix: /api/login
+        methods: [POST]
+        algorithm: sliding_window_log
+        limit: 5
+        window: 1m
+      - name: search
+        path_prefix: /api/search
+        algorithm: sliding_window_counter
+        limit: 100
+        window: 1m
+        cost: 5
+        key: header:X-API-Key
+    default:
+      algorithm: token_bucket
+      limit: 10
+      window: 1s
+      burst: 20
+
+# Redis connection. `bundled: true` runs a single in-memory Redis next to the
+# limiter, which is right for demos and CI. In production point the chart at
+# your own Redis, Sentinel or Cluster with bundled: false.
+redis:
+  bundled: true
+  mode: standalone          # standalone | sentinel | cluster
+  addr: ""                  # host:port, or a comma-separated list; required unless bundled
+  masterName: ""            # Sentinel master name
+  db: 0
+  password: ""              # stored in the chart's Secret
+  existingSecret: ""        # or read the password from this Secret
+  existingSecretKey: redis-password
+  timeout: 50ms
+  image:
+    repository: redis
+    tag: 7-alpine
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
+# Bearer token for GET /admin/rules (the endpoint answers 404 when unset).
+adminToken:
+  value: ""
+  existingSecret: ""
+  existingSecretKey: admin-token
+
+keyPrefix: rl
+trustProxy: false           # use the first X-Forwarded-For address as the client IP
+upstreamURL: ""             # proxy allowed requests here; unset serves the demo API
+breaker:
+  failures: 5
+  cooldown: 1s
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Readiness deliberately uses /healthz, not /readyz. /readyz fails while Redis
+# is unreachable, and every replica shares the same Redis, so a readiness
+# probe on it would pull all pods out of the Service at once: an outage of
+# the limiter's cache would become an outage of the API it protects, and the
+# open/local failure policies would never get a request. Set checkRedis: true
+# only with failure_policy: closed and a client that retries elsewhere.
+readiness:
+  checkRedis: false
+
+# Seconds to keep serving after the pod is marked for deletion, so endpoints
+# drop it before the app stops accepting connections (preStop sleep action).
+preStopSleepSeconds: 5
+terminationGracePeriodSeconds: 30
+
+resources:
+  requests: {cpu: 100m, memory: 64Mi}
+  limits: {memory: 256Mi}
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# ServiceMonitor for the Prometheus Operator (needs its CRDs).
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# Spread replicas over nodes when the scheduler can; never blocks scheduling.
+topologySpread: true

@@ -1,0 +1,171 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ratelimiter.fullname" . }}
+  labels:
+    {{- include "ratelimiter.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "ratelimiter.limiterSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+        {{- /* Secrets are env vars, read once at start: roll the pods when
+               they change. The rules ConfigMap is deliberately left out,
+               because the app hot-reloads it without a restart. */}}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "ratelimiter.labels" . | nindent 8 }}
+        app.kubernetes.io/component: limiter
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "ratelimiter.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ratelimiter
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            - name: RULES_PATH
+              value: /etc/ratelimiter/rules.yaml
+            - name: RULES_RELOAD_INTERVAL
+              value: {{ .Values.rules.reloadInterval | quote }}
+            - name: REDIS_MODE
+              value: {{ .Values.redis.mode | quote }}
+            - name: REDIS_ADDR
+              value: {{ include "ratelimiter.redisAddr" . | quote }}
+            {{- if .Values.redis.masterName }}
+            - name: REDIS_MASTER_NAME
+              value: {{ .Values.redis.masterName | quote }}
+            {{- end }}
+            - name: REDIS_DB
+              value: {{ .Values.redis.db | quote }}
+            - name: REDIS_TIMEOUT
+              value: {{ .Values.redis.timeout | quote }}
+            {{- if or .Values.redis.password .Values.redis.existingSecret }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret | default (include "ratelimiter.secretName" .) }}
+                  key: {{ .Values.redis.existingSecretKey }}
+            {{- end }}
+            {{- if or .Values.adminToken.value .Values.adminToken.existingSecret }}
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.adminToken.existingSecret | default (include "ratelimiter.secretName" .) }}
+                  key: {{ .Values.adminToken.existingSecretKey }}
+            {{- end }}
+            - name: KEY_PREFIX
+              value: {{ .Values.keyPrefix | quote }}
+            - name: TRUST_PROXY
+              value: {{ .Values.trustProxy | quote }}
+            {{- if .Values.upstreamURL }}
+            - name: UPSTREAM_URL
+              value: {{ .Values.upstreamURL | quote }}
+            {{- end }}
+            - name: BREAKER_FAILURES
+              value: {{ .Values.breaker.failures | quote }}
+            - name: BREAKER_COOLDOWN
+              value: {{ .Values.breaker.cooldown | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: {{ ternary "/readyz" "/healthz" .Values.readiness.checkRedis }}
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            # A directory mount, never subPath: subPath files are not updated
+            # when the ConfigMap changes, which would silently stop hot reload.
+            - name: rules
+              mountPath: /etc/ratelimiter
+              readOnly: true
+      volumes:
+        - name: rules
+          configMap:
+            name: {{ .Values.rules.existingConfigMap | default (printf "%s-rules" (include "ratelimiter.fullname" .)) }}
+      {{- if .Values.topologySpread }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "ratelimiter.limiterSelectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,45 @@
+{{- /* `helm test`: through the Service, the demo route answers 200 until the
+       default token bucket's burst is spent, then 429 with Retry-After. */}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "ratelimiter.fullname" . }}-test-limits
+  labels:
+    {{- include "ratelimiter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: check
+      image: busybox:1.37
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      env:
+        - name: URL
+          value: "http://{{ include "ratelimiter.fullname" . }}:{{ .Values.service.port }}"
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          wget -q -O /dev/null "$URL/healthz"
+          # Send requests until one is limited; busybox wget exits non-zero on 4xx.
+          for i in $(seq 1 200); do
+            if ! out=$(wget -q -O /dev/null "$URL/api/helm-test" 2>&1); then
+              case "$out" in *429*) echo "limited after $i requests"; exit 0 ;; esac
+              echo "$out"; exit 1
+            fi
+          done
+          echo "no 429 after 200 requests"; exit 1

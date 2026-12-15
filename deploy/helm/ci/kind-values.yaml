@@ -1,0 +1,10 @@
+# Values for the kind end-to-end test (scripts/kind-e2e.sh).
+replicaCount: 2
+image:
+  repository: ratelimiter
+  tag: kind
+  pullPolicy: Never
+adminToken:
+  value: kind-admin-token
+rules:
+  reloadInterval: 2s

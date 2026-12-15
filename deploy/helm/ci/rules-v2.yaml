@@ -1,0 +1,27 @@
+# The chart's default rules plus one new rule, applied with `helm upgrade`
+# by scripts/kind-e2e.sh to prove limits change without a pod restart.
+failure_policy: local
+rules:
+  - name: reload-check
+    path_prefix: /api/reload-check
+    algorithm: sliding_window_log
+    limit: 1
+    window: 1m
+  - name: login
+    path_prefix: /api/login
+    methods: [POST]
+    algorithm: sliding_window_log
+    limit: 5
+    window: 1m
+  - name: search
+    path_prefix: /api/search
+    algorithm: sliding_window_counter
+    limit: 100
+    window: 1m
+    cost: 5
+    key: header:X-API-Key
+default:
+  algorithm: token_bucket
+  limit: 10
+  window: 1s
+  burst: 20

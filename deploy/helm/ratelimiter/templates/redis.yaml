@@ -1,0 +1,81 @@
+{{- if .Values.redis.bundled }}
+{{- /* Single in-memory Redis for demos and CI: no persistence, one replica.
+       Rate-limit state is short-lived by nature, so losing it on a restart
+       only resets windows; use your own Redis/Sentinel/Cluster in production. */}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ratelimiter.redisName" . }}
+  labels:
+    {{- include "ratelimiter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ratelimiter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: redis
+  template:
+    metadata:
+      labels:
+        {{- include "ratelimiter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999 # the redis user of the official image
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: "{{ .Values.redis.image.repository }}:{{ .Values.redis.image.tag }}"
+          imagePullPolicy: {{ .Values.redis.image.pullPolicy }}
+          args: ["--save", "", "--appendonly", "no"{{ if or .Values.redis.password .Values.redis.existingSecret }}, "--requirepass", "$(REDIS_PASSWORD)"{{ end }}]
+          {{- if or .Values.redis.password .Values.redis.existingSecret }}
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.redis.existingSecret | default (include "ratelimiter.secretName" .) }}
+                  key: {{ .Values.redis.existingSecretKey }}
+          {{- end }}
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ratelimiter.redisName" . }}
+  labels:
+    {{- include "ratelimiter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+  selector:
+    {{- include "ratelimiter.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+{{- end }}

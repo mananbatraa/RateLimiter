@@ -1,0 +1,11 @@
+apiVersion: v2
+name: ratelimiter
+description: Distributed rate limiter (HTTP + gRPC) backed by Redis, with hot-reloaded rules from a ConfigMap
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0" # preStop sleep action
+home: https://github.com/mananbatraa/ratelimiter
+sources:
+  - https://github.com/mananbatraa/ratelimiter
+keywords: [rate-limiting, redis, api-gateway]
