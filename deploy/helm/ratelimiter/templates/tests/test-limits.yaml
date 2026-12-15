@@ -37,7 +37,7 @@ spec:
           wget -q -O /dev/null "$URL/healthz"
           # Send requests until one is limited; busybox wget exits non-zero on 4xx.
           for i in $(seq 1 200); do
-            if ! out=$(wget -q -O /dev/null "$URL/api/helm-test" 2>&1); then
+            if ! out=$(wget -q -O /dev/null "$URL/api/hello" 2>&1); then
               case "$out" in *429*) echo "limited after $i requests"; exit 0 ;; esac
               echo "$out"; exit 1
             fi

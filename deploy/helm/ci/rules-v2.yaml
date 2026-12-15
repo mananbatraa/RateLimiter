@@ -2,8 +2,8 @@
 # by scripts/kind-e2e.sh to prove limits change without a pod restart.
 failure_policy: local
 rules:
-  - name: reload-check
-    path_prefix: /api/reload-check
+  - name: hello-strict
+    path_prefix: /api/hello
     algorithm: sliding_window_log
     limit: 1
     window: 1m

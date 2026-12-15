@@ -67,8 +67,8 @@ func TestChartE2ERulesParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rs.Rules[0].Name != "reload-check" || rs.Rules[0].Limit != 1 {
-		t.Fatalf("first rule = %+v, want reload-check with limit 1", rs.Rules[0])
+	if rs.Rules[0].Name != "hello-strict" || rs.Rules[0].Limit != 1 {
+		t.Fatalf("first rule = %+v, want hello-strict with limit 1", rs.Rules[0])
 	}
 }
 

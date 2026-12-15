@@ -63,7 +63,7 @@ expect "3 logins on pod A, then 3 on pod B" "$got" "200 200 200 200 200 429"
 
 step "3. helm upgrade with new rules, no restart"
 before=$(pod_state)
-expect "reload-check before the upgrade (default bucket)" "$(codes $A GET /api/reload-check 2)" "200 200"
+expect "/api/hello before the upgrade (default bucket)" "$(codes $A GET /api/hello 2)" "200 200"
 old_sha=$(admin $A | jq -r .sha256)
 helm upgrade "$REL" deploy/helm/ratelimiter -n "$NS" --reuse-values \
   --set-file rules.content=deploy/helm/ci/rules-v2.yaml --wait --timeout 3m
@@ -76,10 +76,10 @@ until [[ $(admin $A | jq -r .sha256) == "$want_sha" && $(admin $B | jq -r .sha25
 done
 echo "ok   both pods reloaded the new rules $((SECONDS - start))s after helm upgrade"
 expect "same pods, no restarts" "$(pod_state)" "$before"
-expect "first rule is now reload-check" "$(admin $B | jq -r '.rules[0].name')" reload-check
+expect "first rule is now hello-strict" "$(admin $B | jq -r '.rules[0].name')" hello-strict
 expect "local_replicas still filled in" "$(admin $B | jq -r .local_replicas)" 2
-got="$(codes $A GET /api/reload-check 1) $(codes $B GET /api/reload-check 1)"
-expect "reload-check (1/min) shared by both pods" "$got" "200 429"
+got="$(codes $A GET /api/hello 1) $(codes $B GET /api/hello 1)"
+expect "hello-strict (1/min) shared by both pods" "$got" "200 429"
 curl -s "localhost:$A/metrics" | grep -Eq '^ratelimiter_rule_reloads_total\{[^}]*"reloaded"[^}]*\} [1-9]' \
   || fail "ratelimiter_rule_reloads_total{result=reloaded} not counted"
 echo "ok   reload counted in ratelimiter_rule_reloads_total"
