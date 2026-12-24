@@ -104,6 +104,10 @@ spec:
               value: {{ .Values.breaker.failures | quote }}
             - name: BREAKER_COOLDOWN
               value: {{ .Values.breaker.cooldown | quote }}
+            - name: DENY_CACHE_TTL
+              value: {{ .Values.denyCache.ttl | quote }}
+            - name: DENY_CACHE_SIZE
+              value: {{ .Values.denyCache.size | int64 | quote }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

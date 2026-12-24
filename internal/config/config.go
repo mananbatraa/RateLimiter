@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -512,6 +513,11 @@ type Server struct {
 	// BreakerCooldown, during which the failure policy applies immediately.
 	BreakerFailures int
 	BreakerCooldown time.Duration
+	// DenyCacheTTL caps how long a replica answers a client's repeat denials
+	// itself instead of asking Redis. Zero disables the cache.
+	DenyCacheTTL time.Duration
+	// DenyCacheSize is how many denials a replica remembers.
+	DenyCacheSize int
 	// AdminToken enables GET /admin/rules for bearers of this token. Empty
 	// disables the endpoint.
 	AdminToken string
@@ -551,6 +557,12 @@ func FromEnv(getenv func(string) string) (Server, error) {
 	}
 	if s.BreakerCooldown, err = time.ParseDuration(get("BREAKER_COOLDOWN", "1s")); err != nil || s.BreakerCooldown <= 0 {
 		return s, fmt.Errorf("config: BREAKER_COOLDOWN: invalid duration %q", getenv("BREAKER_COOLDOWN"))
+	}
+	if s.DenyCacheTTL, err = time.ParseDuration(get("DENY_CACHE_TTL", "1s")); err != nil || s.DenyCacheTTL < 0 {
+		return s, fmt.Errorf("config: DENY_CACHE_TTL: invalid duration %q", getenv("DENY_CACHE_TTL"))
+	}
+	if s.DenyCacheSize, err = strconv.Atoi(get("DENY_CACHE_SIZE", "65536")); err != nil || s.DenyCacheSize < 1 {
+		return s, errors.New("config: DENY_CACHE_SIZE: must be an integer >= 1")
 	}
 	if err := s.validateRedis(); err != nil {
 		return s, err

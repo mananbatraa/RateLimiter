@@ -32,6 +32,7 @@ lacks default '^ +subPath:'
 lacks default 'kind: Secret'
 lacks default 'checksum/rules'
 has default 'kind: PodDisruptionBudget'
+has default 'value: "65536"'
 
 render production \
   --set redis.bundled=false --set redis.mode=sentinel \
@@ -67,7 +68,8 @@ echo "ok   limiter selectors carry the component label"
 
 # values.schema.json must reject these.
 for bad in 'redis.bundled=false' 'redis.mode=sentinel' 'replicaCount=0' \
-           'rules.reloadInterval=soon' 'redis.mode=memcached'; do
+           'rules.reloadInterval=soon' 'redis.mode=memcached' \
+           'denyCache.ttl=forever' 'denyCache.size=0'; do
   if helm template t "$CHART" --kube-version "$KUBE_VERSION" --set "$bad" >/dev/null 2>&1; then
     fail "schema accepted --set $bad"
   fi
