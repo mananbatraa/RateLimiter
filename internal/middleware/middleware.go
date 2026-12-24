@@ -155,7 +155,13 @@ func (opts Options) decide(ctx context.Context, rules *config.Rules, cfg *config
 	d.rule = rule.Limiter()
 	start := time.Now()
 	d.res, d.err = opts.Limiter.Allow(ctx, key, d.rule, rule.Cost)
-	if opts.Metrics != nil {
+	switch {
+	case opts.Metrics == nil:
+	case d.res.Cached:
+		// Not a backend round trip, so it would only dilute the latency
+		// histogram.
+		opts.Metrics.DenyCacheHits.WithLabelValues(rule.Name).Inc()
+	default:
 		opts.Metrics.Latency.WithLabelValues(rule.Name, string(d.rule.Algorithm)).Observe(time.Since(start).Seconds())
 	}
 	if d.err == nil {

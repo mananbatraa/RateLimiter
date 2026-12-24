@@ -221,7 +221,10 @@ func TestSentinelFailover(t *testing.T) {
 		return err == nil && strings.Contains(info, "state=online")
 	})
 
-	base := serveWith(t, map[string]string{"REDIS_MODE": "sentinel", "REDIS_ADDR": addrs, "REDIS_MASTER_NAME": master})
+	// The deny cache is off so that every 429 below comes from Redis: this
+	// test is about what the new master knows.
+	base := serveWith(t, map[string]string{"REDIS_MODE": "sentinel", "REDIS_ADDR": addrs, "REDIS_MASTER_NAME": master,
+		"DENY_CACHE_TTL": "0s"})
 	send := func(method, path, ip string) int {
 		req, err := http.NewRequestWithContext(ctx, method, base+path, nil)
 		if err != nil {

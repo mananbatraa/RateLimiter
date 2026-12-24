@@ -83,6 +83,11 @@ upstreamURL: ""             # proxy allowed requests here; unset serves the demo
 breaker:
   failures: 5
   cooldown: 1s
+# Each pod answers a client's repeat denials itself for up to `ttl` (never past
+# the client's Retry-After) instead of asking Redis. "0s" turns it off.
+denyCache:
+  ttl: 1s
+  size: 65536               # denials remembered per pod
 extraEnv: []
 
 service:

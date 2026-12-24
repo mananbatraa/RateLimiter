@@ -80,6 +80,8 @@ type Result struct {
 	RetryAfter time.Duration
 	// ResetAfter is how long until the key is back at full capacity.
 	ResetAfter time.Duration
+	// Cached is true when a DenyCache answered without asking the backend.
+	Cached bool
 }
 
 // Limiter decides whether a request identified by key may proceed.
