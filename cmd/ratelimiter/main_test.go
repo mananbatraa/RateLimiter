@@ -237,3 +237,30 @@ func TestNewRedisClientPerMode(t *testing.T) {
 		})
 	}
 }
+
+func TestWiringAnswersRepeatDenialsWithoutRedis(t *testing.T) {
+	base, mr, _, _ := startApp(t)
+	for i, want := range []int{200, 200, 429} {
+		if res := do(t, "POST", base+"/api/login", nil); res.StatusCode != want {
+			t.Fatalf("login #%d: %d, want %d", i+1, res.StatusCode, want)
+		}
+	}
+	calls := mr.CommandCount()
+	res := do(t, "POST", base+"/api/login", nil)
+	if res.StatusCode != 429 || res.Header.Get("Retry-After") == "" || res.Header.Get("RateLimit-Remaining") != "0" {
+		t.Fatalf("cached denial: %d %v", res.StatusCode, res.Header)
+	}
+	if got := mr.CommandCount(); got != calls {
+		t.Fatalf("repeat denial sent %d commands to Redis, want 0", got-calls)
+	}
+	body, _ := io.ReadAll(do(t, "GET", base+"/metrics", nil).Body)
+	for _, line := range []string{
+		`ratelimiter_deny_cache_hits_total{rule="login"} 1`,
+		`ratelimiter_decisions_total{algorithm="sliding_window_log",outcome="limited",rule="login"} 2`,
+		`ratelimiter_decision_duration_seconds_count{algorithm="sliding_window_log",rule="login"} 3`,
+	} {
+		if !strings.Contains(string(body), line+"\n") {
+			t.Errorf("metrics lack %s", line)
+		}
+	}
+}

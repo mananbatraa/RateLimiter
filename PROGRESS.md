@@ -83,6 +83,13 @@ Build window: Nov 18–19, 2026 (scheduled runs at 10:40 AM, 4:40 PM and 10:40 P
 - CI `helm` job: `helm lint --strict` + `scripts/helm-check.sh` (5 value sets through kubeconform 1.33 incl. the ServiceMonitor CRD, rendered checks, 5 schema rejections). CI `kubernetes` job on kind (`scripts/kind-up.sh`, `scripts/kind-e2e.sh`): helm test, shared limit across 2 pods (200x5 then 429), helm upgrade reload with same pod UIDs and 0 restarts (85 s, kubelet sync), Redis scaled to 0 keeps 2 ready endpoints with local fallback 200 200 429, /readyz recovers. `make helm-check kind-up kind-e2e kind-down`.
 - Sandbox note: installing helm/kubeconform locally was blocked this run, so the chart was developed against CI on a draft PR.
 
+### Dec 24, 3:20 AM
+- `limiter.DenyCache` (`internal/limiter/denycache.go`): each replica answers repeat denials in process until the backend's `RetryAfter`, capped by `DENY_CACHE_TTL` (1s, `0s` = off) and `DENY_CACHE_SIZE` (65536). Sits outside the breaker. Keyed by (key, rule limits, cost), so hot reloads and different costs never share an entry; deadline counted from before the backend call; 1 µs given back for the scripts' round-up; constant-time sampled eviction.
+- `Result.Cached`, metric `ratelimiter_deny_cache_hits_total{rule}`; cached denials are not observed in the latency histogram. Grafana panel "Denials answered without Redis". Chart values `denyCache.ttl` / `denyCache.size` with schema checks.
+- 208 test cases (incl. topologies), golangci-lint 0 issues.
+- `BenchmarkFlood`: ~23 µs → 0.2 µs per rejected request, 1 → ~0 Redis calls per request.
+- Tests: differential property test (two cached replicas vs an uncached twin, 3 algorithms x 2 backends), slow-reply, TTL recheck, eviction, concurrency, 4 replicas on real Redis admit exactly 100 of 8,000 with <= 132 Redis calls, end-to-end wiring + metrics. `TestSentinelFailover` runs with the cache off so its 429s come from the new master.
+
 ## Next steps
 The build window for this project has ended (the next slot moves to secure-auth-file-share). Ideas if it is picked up again:
 1. Publish the image to GHCR on tags and the chart as an OCI artifact, so `helm install` works without a local build.

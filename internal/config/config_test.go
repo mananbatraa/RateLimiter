@@ -152,7 +152,8 @@ func TestFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s.ListenAddr != ":8080" || s.RedisAddr != "localhost:6379" || s.RedisTimeout != 50*time.Millisecond || s.TrustProxy ||
-		s.RulesReloadInterval != 0 || s.BreakerFailures != 5 || s.BreakerCooldown != time.Second || s.AdminToken != "" {
+		s.RulesReloadInterval != 0 || s.BreakerFailures != 5 || s.BreakerCooldown != time.Second || s.AdminToken != "" ||
+		s.DenyCacheTTL != time.Second || s.DenyCacheSize != 65536 {
 		t.Fatalf("defaults wrong: %+v", s)
 	}
 
@@ -165,18 +166,21 @@ func TestFromEnv(t *testing.T) {
 		t.Fatalf("overrides wrong: %+v", s)
 	}
 
-	env = map[string]string{"RULES_RELOAD_INTERVAL": "15s", "BREAKER_FAILURES": "3", "BREAKER_COOLDOWN": "250ms"}
+	env = map[string]string{"RULES_RELOAD_INTERVAL": "15s", "BREAKER_FAILURES": "3", "BREAKER_COOLDOWN": "250ms",
+		"DENY_CACHE_TTL": "0s", "DENY_CACHE_SIZE": "100"}
 	s, err = FromEnv(get)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.RulesReloadInterval != 15*time.Second || s.BreakerFailures != 3 || s.BreakerCooldown != 250*time.Millisecond {
-		t.Fatalf("reload/breaker overrides wrong: %+v", s)
+	if s.RulesReloadInterval != 15*time.Second || s.BreakerFailures != 3 || s.BreakerCooldown != 250*time.Millisecond ||
+		s.DenyCacheTTL != 0 || s.DenyCacheSize != 100 {
+		t.Fatalf("reload/breaker/deny cache overrides wrong: %+v", s)
 	}
 
 	for k, v := range map[string]string{
 		"REDIS_DB": "x", "TRUST_PROXY": "perhaps", "REDIS_TIMEOUT": "fast",
 		"RULES_RELOAD_INTERVAL": "-1s", "BREAKER_FAILURES": "0", "BREAKER_COOLDOWN": "soon",
+		"DENY_CACHE_TTL": "-1s", "DENY_CACHE_SIZE": "0",
 	} {
 		env = map[string]string{k: v}
 		if _, err := FromEnv(get); err == nil || !strings.Contains(err.Error(), k) {

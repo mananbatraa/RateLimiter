@@ -579,6 +579,54 @@
         }
       ],
       "description": "For each shadow rule, the percentage of matching requests it would have rejected if it were enforcing. Use it to size a new limit before turning shadow off."
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Denials answered without Redis",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "100 * sum by (rule) (rate(ratelimiter_deny_cache_hits_total[1m])) / sum by (rule) (rate(ratelimiter_decisions_total{outcome=~\"(shadow_)?limited\"}[1m]))",
+          "legendFormat": "{{rule}}"
+        }
+      ],
+      "description": "Share of each rule's denials that the in-process deny cache answered. High during a flood from clients already over their limit: that traffic costs Redis nothing."
     }
   ],
   "templating": {

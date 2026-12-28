@@ -11,13 +11,14 @@ It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`),
 - **Graceful degradation:** if Redis is down, fail open (serve traffic), fail closed (`503`), or fail **local**: keep limiting with an in-process limiter on each replica that makes the same decisions as the Lua scripts. A circuit breaker stops paying the Redis timeout on every request during an outage.
 - **gRPC too:** unary and stream server interceptors share the rules file, limiters, failure policy, shadow rules and metrics with the HTTP middleware. Limited calls fail with `RESOURCE_EXHAUSTED` carrying standard `RetryInfo` and `ErrorInfo` details, and `ratelimit-*` / `retry-after` arrive as response metadata.
 - **Per-client tiers and allowlists:** `overrides` give listed API keys, IPs or CIDR ranges their own limits (a pricing tier, a partner quota) in a bucket of their own, or exempt them entirely. Keys can be listed as SHA-256 hashes so secrets stay out of the rules file; lookup is a map hit, 13 ns with 10,000 keys listed and no allocations.
+- **Floods stay off Redis:** once a client is over its limit, each replica answers its repeat requests from an in-process deny cache: 0.2 µs instead of 23 µs and no Redis call, with the same decisions Redis would have made (see [Deny cache](#deny-cache)).
 - **Shadow rules:** mark a rule `shadow: true` to run a candidate limit on live traffic next to the one in force. Would-be rejections are counted and logged, but never enforced.
 - **Any Redis topology:** standalone, Sentinel (follows failovers) or Cluster (`REDIS_MODE`). Keys carry a hash tag, so every Lua script stays on one slot; integration tests check exact limits on a 3-master cluster and across a live Sentinel failover.
 - **Hot reload:** edit `rules.yaml` and send `SIGHUP` (or let it poll). Invalid edits are rejected and the last good rules stay in force.
 - **Kubernetes:** a Helm chart (`deploy/helm/ratelimiter`) mounts the rules from a ConfigMap so `helm upgrade` changes limits with no pod restart, derives `local_replicas` from the replica count (or HPA maximum), and keeps pods Ready through a Redis outage so the fallback can do its job. CI installs it on kind and proves all three.
 - **Observability:** Prometheus metrics for decisions, latency, backend errors, breaker state and reloads, a provisioned Grafana dashboard, `/healthz`, `/readyz`, and a token-protected `/admin/rules` that shows the rules in force and the hash of the file they came from.
 - **Load tested:** k6 against two replicas lets through 319 of 6,000 requests where the configured limit allows 320, with p99 under 1.5 ms; with Redis stopped mid-run the local fallback holds the same ~11 req/s and no request fails (see [Load test results](#load-test-results)).
-- **Tested:** 185 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
+- **Tested:** 208 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
 
 ## Architecture
 
@@ -35,11 +36,13 @@ flowchart LR
     G[Grafana] -. query .-> P
 ```
 
-Inside a replica, the Redis limiter sits behind a circuit breaker, with an in-process limiter as the fallback:
+Inside a replica, the Redis limiter sits behind a deny cache and a circuit breaker, with an in-process limiter as the fallback:
 
 ```mermaid
 flowchart LR
-    MW[Middleware] --> BR{Circuit breaker}
+    MW[Middleware] --> DC{Deny cache}
+    DC -- "already over limit" --> E429[429]
+    DC -- otherwise --> BR{Circuit breaker}
     BR -- closed --> RL[Redis limiter<br/>Lua scripts] --> R[(Redis)]
     BR -- "open / error" --> FP{failure_policy}
     FP -- open --> ALLOW[serve request]
@@ -95,6 +98,33 @@ A rate limiter that depends on Redis has to decide what an outage means. There a
 **`local` in detail.** Each replica holds a `MemoryLimiter` that implements the same three algorithms with the same arithmetic as the Lua scripts (`TestMemoryMatchesLua` replays random traffic through both and checks every decision matches). State is per replica, so with N replicas behind a round-robin balancer a client could get N times its limit. `local_replicas: N` divides each limit by N (never below 1, never below the rule's cost) to keep the fleet-wide total close to the configured one. The fallback starts empty, so a client gets a fresh budget at the moment Redis fails; that is the trade for not needing any shared state.
 
 **Circuit breaker.** Without one, every request during an outage waits the full `REDIS_TIMEOUT` before the policy applies, which adds 50 ms to every request exactly when the system is under stress. After `BREAKER_FAILURES` consecutive errors the breaker opens and calls fail instantly for `BREAKER_COOLDOWN`. Then a single trial request goes to Redis (half-open): success closes the circuit, failure re-opens it. Invalid rules and cancelled client requests don't count as failures. `ratelimiter_breaker_open` shows the state.
+
+## Deny cache
+
+The client sending the most traffic is usually one that is already over its limit, and without help every one of those rejections costs a Redis script call. Each replica therefore remembers denials: until the client could possibly be let in again, it answers `429` itself.
+
+**It never rejects a request Redis would have allowed.** When Redis denies a request it also returns the earliest moment that request could fit. Tokens refill at a fixed rate, log entries expire at fixed times and the previous window's weight decays linearly, so nothing brings that moment forward; requests admitted by other replicas only push it back. The replica counts from just *before* it called Redis, so a slow reply makes the entry expire early rather than late, and it only measures elapsed time, so clock skew against Redis doesn't matter. Admissions are never cached, so limits stay exact across replicas.
+
+| | Behaviour |
+|---|---|
+| `DENY_CACHE_TTL` (`1s`) | Upper bound on serving one denial before asking Redis again, even if `Retry-After` is an hour. If the state in Redis goes away (you delete a client's key to unblock it, or a failover loses writes), replicas notice within this time. A blocked client costs about one Redis call per second per replica. `0s` turns the cache off. |
+| `DENY_CACHE_SIZE` (`65536`) | Most denials held. A full shard samples 8 entries and drops the expired ones, or the one closest to expiring, so inserting is constant time during a flood of distinct clients. |
+| Hot reload | The limits are part of the cache key, so raising a limit applies at once. |
+| Redis outage | Denials already cached are served until they expire; then the failure policy applies. |
+| Headers | `Retry-After` and `RateLimit-Reset` count down as they would from Redis. `RateLimit-Remaining` is the value from the last Redis answer. |
+| Metrics | Cached denials count as `limited` as usual, plus `ratelimiter_deny_cache_hits_total{rule}`. They are left out of the latency histogram, which tracks backend calls. |
+
+One client flooding an exhausted limit (`BenchmarkFlood`, 4 vCPU, local Redis 7, parallel callers, Dec 24 2026):
+
+| Algorithm | Without cache | With cache | Requests reaching Redis |
+|---|---|---|---|
+| token_bucket | 23,314 ns/op | 205 ns/op | 100% → under 0.001% |
+| sliding_window_log | 25,004 ns/op | 199 ns/op | 100% → under 0.001% |
+| sliding_window_counter | 22,104 ns/op | 202 ns/op | 100% → under 0.001% |
+
+The share reaching Redis depends on the flood's rate (this one is millions per second); the fixed cost is the one call per second per replica.
+
+`TestPropertyDenyCacheNeverChangesADecision` checks the claim: two replicas with separate caches share a backend, and every decision on random traffic must equal that of an identical limiter with no cache, for all three algorithms on both the Lua scripts and the memory limiter.
 
 ## Hot reload
 
@@ -181,6 +211,8 @@ The rules file is validated strictly on startup and on every reload. Unknown fie
 | `RULES_RELOAD_INTERVAL` | `0s` (off) | Poll the rules file for changes. `SIGHUP` always reloads |
 | `BREAKER_FAILURES` | `5` | Consecutive Redis errors that open the circuit breaker |
 | `BREAKER_COOLDOWN` | `1s` | How long the breaker stays open before a trial request |
+| `DENY_CACHE_TTL` | `1s` | Longest a replica answers a client's repeat denials without asking Redis. `0s` turns the [deny cache](#deny-cache) off |
+| `DENY_CACHE_SIZE` | `65536` | Denials remembered per replica |
 | `ADMIN_TOKEN` | – (endpoint off) | Bearer token for `GET /admin/rules` |
 
 ## Per-client overrides (tiers)
@@ -252,7 +284,7 @@ srv := grpc.NewServer(
 )
 ```
 
-`limiter.NewMemory(nil)` gives a single-process limiter with the same interface, and `limiter.NewBreaker(lim, limiter.BreakerOptions{})` wraps any limiter in a circuit breaker.
+`limiter.NewMemory(nil)` gives a single-process limiter with the same interface, and `limiter.NewBreaker(lim, limiter.BreakerOptions{})` wraps any limiter in a circuit breaker. `limiter.NewDenyCache(lim, limiter.DenyCacheOptions{})` adds the deny cache; put it outermost.
 
 ## Metrics
 
@@ -263,9 +295,10 @@ srv := grpc.NewServer(
 | `ratelimiter_backend_errors_total` | counter | `rule` |
 | `ratelimiter_breaker_open` | gauge | – |
 | `ratelimiter_rule_reloads_total` | counter | `result` (`reloaded`, `unchanged`, `rejected`) |
+| `ratelimiter_deny_cache_hits_total` | counter | `rule` (repeat denials answered without Redis; also in `decisions_total`) |
 | `ratelimiter_tier_decisions_total` | counter | `rule`, `tier`, `outcome` (decisions made under a per-client override; exempt clients record `exempt`) |
 
-The Grafana dashboard ([`deploy/grafana/dashboards/ratelimiter.json`](deploy/grafana/dashboards/ratelimiter.json)) is provisioned automatically by docker-compose: decision rate, limited %, p50/p99 latency, decisions by outcome, limited by rule, backend errors with breaker state, reloads, and for each shadow rule the share of its traffic it would have limited.
+The Grafana dashboard ([`deploy/grafana/dashboards/ratelimiter.json`](deploy/grafana/dashboards/ratelimiter.json)) is provisioned automatically by docker-compose: decision rate, limited %, p50/p99 latency, decisions by outcome, limited by rule, backend errors with breaker state, reloads, for each shadow rule the share of its traffic it would have limited, and the share of denials answered without Redis.
 
 ## gRPC
 
@@ -425,7 +458,7 @@ The dashboard during an outage run with search and login traffic alongside: the 
 
 ```
 cmd/ratelimiter/      entrypoint: build (wiring) and serve (listener, reload, graceful shutdown), tested end to end
-internal/limiter/     algorithms: Lua scripts + Redis limiter, in-memory limiter, circuit breaker, property tests
+internal/limiter/     algorithms: Lua scripts + Redis limiter, in-memory limiter, circuit breaker, deny cache, property tests
 internal/config/      YAML rules + env settings, strict validation, hot-reload store
 internal/middleware/  net/http middleware and gRPC interceptors: rule matching, client keys, headers, failure policy
 internal/metrics/     Prometheus collectors

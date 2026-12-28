@@ -90,7 +90,7 @@ type redisPinger struct{ c redis.UniversalClient }
 
 func (p redisPinger) Ping(ctx context.Context) error { return p.c.Ping(ctx).Err() }
 
-// build wires settings -> rule store -> Redis -> breaker -> HTTP handler. It
+// build wires settings -> rule store -> Redis -> breaker -> deny cache -> HTTP handler. It
 // does not touch the network beyond creating the (lazy) Redis client, so a
 // missing Redis at startup is handled by the failure policy, not by a crash.
 func build(settings config.Server, logger *slog.Logger) (*app, error) {
@@ -118,7 +118,7 @@ func build(settings config.Server, logger *slog.Logger) (*app, error) {
 		}
 	}
 
-	breaker := limiter.NewBreaker(limiter.NewRedis(rdb, settings.KeyPrefix), limiter.BreakerOptions{
+	var lim limiter.KeyedLimiter = limiter.NewBreaker(limiter.NewRedis(rdb, settings.KeyPrefix), limiter.BreakerOptions{
 		Failures: settings.BreakerFailures,
 		Cooldown: settings.BreakerCooldown,
 		OnStateChange: func(open bool) {
@@ -132,8 +132,17 @@ func build(settings config.Server, logger *slog.Logger) (*app, error) {
 		},
 	})
 
+	if settings.DenyCacheTTL > 0 {
+		// Outside the breaker: a cached denial needs neither Redis nor a
+		// closed circuit.
+		lim = limiter.NewDenyCache(lim, limiter.DenyCacheOptions{
+			MaxTTL:     settings.DenyCacheTTL,
+			MaxEntries: settings.DenyCacheSize,
+		})
+	}
+
 	a.handler, err = server.New(server.Deps{
-		Limiter:  breaker,
+		Limiter:  lim,
 		Fallback: limiter.NewMemory(nil),
 		Rules:    store,
 		Settings: settings,

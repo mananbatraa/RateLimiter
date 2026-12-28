@@ -153,6 +153,20 @@
     "upstreamURL": {
       "type": "string"
     },
+    "denyCache": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ttl": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "breaker": {
       "type": "object",
       "additionalProperties": false,
