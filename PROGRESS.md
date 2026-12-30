@@ -90,8 +90,16 @@ Build window: Nov 18–19, 2026 (scheduled runs at 10:40 AM, 4:40 PM and 10:40 P
 - `BenchmarkFlood`: ~23 µs → 0.2 µs per rejected request, 1 → ~0 Redis calls per request.
 - Tests: differential property test (two cached replicas vs an uncached twin, 3 algorithms x 2 backends), slow-reply, TTL recheck, eviction, concurrency, 4 replicas on real Redis admit exactly 100 of 8,000 with <= 132 Redis calls, end-to-end wiring + metrics. `TestSentinelFailover` runs with the cache off so its 429s come from the new master.
 
+### Dec 30, 1:20 PM
+- Closed two ways around per-IP limits. `TRUST_PROXY` took the first `X-Forwarded-For` entry, which the client writes, and only looked at the first header line. New `internal/clientip`: `Resolver` walks the header from the right past `TRUSTED_PROXIES`; `Bucket` counts IPv6 clients per `IPV6_PREFIX` block (64). HTTP, gRPC and shadow rules share it.
+- Behaviour change: `TRUST_PROXY=true` now means "trust the peer" and uses the last entry. The old `TestClientKey` / gRPC expectations encoded the forgeable behaviour and were updated.
+- Overrides match the exact address; `Resolution.PrefixBits` keeps a client listed more precisely than the block in its own bucket.
+- Chart values `trustedProxies`, `ipv6Prefix` with schema checks (a `/0` is refused by the schema and at startup).
+- Tests: address table, fuzz target for forged headers (15 s in CI), forged-header and rotation floods, IPv6 overrides, gRPC metadata, end to end through the real wiring. 252 test cases incl. topologies, golangci-lint 0 issues. Live check with 200 logins from one client: 200 let through before, 5 after, for both tricks.
+
 ## Next steps
 The build window for this project has ended (the next slot moves to secure-auth-file-share). Ideas if it is picked up again:
 1. Publish the image to GHCR on tags and the chart as an OCI artifact, so `helm install` works without a local build.
 2. Optional `WAIT`-after-write mode for a hard ceiling during Sentinel failover (see README "Failover behaviour").
-3. Grafana panel for `ratelimiter_tier_decisions_total` (limited % per tier); overrides loaded from a separate file or Redis so tiers can change without touching the rules file.
+3. The README's "Using it as a library" needs the packages out of `internal/` (other modules cannot import them today).
+4. Grafana panel for `ratelimiter_tier_decisions_total` (limited % per tier); overrides loaded from a separate file or Redis so tiers can change without touching the rules file.

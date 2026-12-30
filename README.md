@@ -12,13 +12,14 @@ It ships as a gateway you can run in front of any HTTP service (`UPSTREAM_URL`),
 - **gRPC too:** unary and stream server interceptors share the rules file, limiters, failure policy, shadow rules and metrics with the HTTP middleware. Limited calls fail with `RESOURCE_EXHAUSTED` carrying standard `RetryInfo` and `ErrorInfo` details, and `ratelimit-*` / `retry-after` arrive as response metadata.
 - **Per-client tiers and allowlists:** `overrides` give listed API keys, IPs or CIDR ranges their own limits (a pricing tier, a partner quota) in a bucket of their own, or exempt them entirely. Keys can be listed as SHA-256 hashes so secrets stay out of the rules file; lookup is a map hit, 13 ns with 10,000 keys listed and no allocations.
 - **Floods stay off Redis:** once a client is over its limit, each replica answers its repeat requests from an in-process deny cache: 0.2 µs instead of 23 µs and no Redis call, with the same decisions Redis would have made (see [Deny cache](#deny-cache)).
+- **Per-IP limits that hold:** `X-Forwarded-For` is read from the right through the proxies you list, so forged entries are ignored, and IPv6 clients are limited per /64, so rotating addresses doesn't help (see [Who is the client?](#who-is-the-client)).
 - **Shadow rules:** mark a rule `shadow: true` to run a candidate limit on live traffic next to the one in force. Would-be rejections are counted and logged, but never enforced.
 - **Any Redis topology:** standalone, Sentinel (follows failovers) or Cluster (`REDIS_MODE`). Keys carry a hash tag, so every Lua script stays on one slot; integration tests check exact limits on a 3-master cluster and across a live Sentinel failover.
 - **Hot reload:** edit `rules.yaml` and send `SIGHUP` (or let it poll). Invalid edits are rejected and the last good rules stay in force.
 - **Kubernetes:** a Helm chart (`deploy/helm/ratelimiter`) mounts the rules from a ConfigMap so `helm upgrade` changes limits with no pod restart, derives `local_replicas` from the replica count (or HPA maximum), and keeps pods Ready through a Redis outage so the fallback can do its job. CI installs it on kind and proves all three.
 - **Observability:** Prometheus metrics for decisions, latency, backend errors, breaker state and reloads, a provisioned Grafana dashboard, `/healthz`, `/readyz`, and a token-protected `/admin/rules` that shows the rules in force and the hash of the file they came from.
 - **Load tested:** k6 against two replicas lets through 319 of 6,000 requests where the configured limit allows 320, with p99 under 1.5 ms; with Redis stopped mid-run the local fallback holds the same ~11 req/s and no request fails (see [Load test results](#load-test-results)).
-- **Tested:** 208 test cases plus a fuzz target, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
+- **Tested:** 252 test cases plus two fuzz targets, golangci-lint clean. Property tests drive random traffic through both backends and check that no window ever admits more than the algorithm allows, a differential test checks the in-memory fallback matches the Lua scripts decision for decision, and a concurrency test against real Redis fires 500 requests at once and checks that exactly 100 get through.
 
 ## Architecture
 
@@ -205,7 +206,9 @@ The rules file is validated strictly on startup and on every reload. Unknown fie
 | `REDIS_PASSWORD` / `REDIS_DB` | – / `0` | Redis auth and database (Cluster only supports `0`) |
 | `RULES_PATH` | `config/rules.yaml` | Rules file |
 | `UPSTREAM_URL` | – | Proxy allowed requests here. When unset, a built-in demo API answers |
-| `TRUST_PROXY` | `false` | Use the first `X-Forwarded-For` address as the client IP |
+| `TRUSTED_PROXIES` | – | Comma-separated addresses or CIDRs of the proxies in front of the limiter (see [Who is the client?](#who-is-the-client)) |
+| `TRUST_PROXY` | `false` | Trust whoever connects as a proxy and use the last `X-Forwarded-For` address, the one it added |
+| `IPV6_PREFIX` | `64` | Limit IPv6 clients per block of this size (32 to 128; 128 limits each address separately) |
 | `REDIS_TIMEOUT` | `50ms` | Upper bound on each limiter call before the failure policy applies |
 | `KEY_PREFIX` | `rl` | Redis key prefix |
 | `RULES_RELOAD_INTERVAL` | `0s` (off) | Poll the rules file for changes. `SIGHUP` always reloads |
@@ -214,6 +217,38 @@ The rules file is validated strictly on startup and on every reload. Unknown fie
 | `DENY_CACHE_TTL` | `1s` | Longest a replica answers a client's repeat denials without asking Redis. `0s` turns the [deny cache](#deny-cache) off |
 | `DENY_CACHE_SIZE` | `65536` | Denials remembered per replica |
 | `ADMIN_TOKEN` | – (endpoint off) | Bearer token for `GET /admin/rules` |
+
+## Who is the client?
+
+A per-IP limit is only as good as the IP. Two things let a client look like many:
+
+**Forged `X-Forwarded-For`.** Proxies *append* the address they accepted the connection from, so everything to the left of that is whatever the client sent. Taking the first entry hands the client a fresh budget for every address it makes up. The limiter reads the header from the right instead: it skips addresses in `TRUSTED_PROXIES` and stops at the first one that isn't, which is the address your outermost proxy saw.
+
+```
+X-Forwarded-For: 1.2.3.4, 203.0.113.9, 10.0.3.7      TRUSTED_PROXIES=10.0.0.0/8
+                 forged   client       your CDN/LB   (peer: 10.0.1.2, your ingress)
+```
+
+| Setup | Setting |
+|---|---|
+| Clients connect directly | Nothing: the header is ignored |
+| One or more proxies with known networks | `TRUSTED_PROXIES=10.0.0.0/8,...`, covering every hop. A client that reaches the limiter without going through them is limited by its own address |
+| Exactly one proxy, address unknown or a unix socket, and no way around it | `TRUST_PROXY=true`. Combined with `TRUSTED_PROXIES`, it trusts the peer and then skips the listed hops |
+
+Repeated header lines are read as one list, entries may carry ports, and an unreadable entry ends the walk at the last hop that could be verified. `/0` networks are refused at startup, because trusting everyone brings the forgery back. `FuzzResolveIgnoresForgedPrefix` checks that no forged text changes who the client is.
+
+**IPv6 rotation.** A single customer usually gets at least a /64, and can use a new one of its 2^64 addresses for every request. IPv6 clients are therefore counted per `IPV6_PREFIX` block (`64`; use `56` or `48` if your clients are assigned more). [Overrides](#per-client-overrides-tiers) still match the exact address, and a client listed more precisely than the block keeps a budget of its own.
+
+Logins let through out of 200 sent by one client at the shipped 5/min limit, before and after this was added (Dec 30 2026):
+
+| | Before | After |
+|---|---|---|
+| New forged `X-Forwarded-For` entry each time | 200 | 5 |
+| New address from the same /64 each time | 200 | 5 |
+
+Resolving and bucketing an address takes about 0.35 µs through two proxies, and the same with 8 KiB of forged entries in front, since those are never read.
+
+> **Upgrading:** `TRUST_PROXY=true` used to take the *first* entry. Behind one proxy nothing changes for honest clients. Behind several, list them in `TRUSTED_PROXIES`; otherwise every client is limited as the outer proxy's address, together. IPv6 clients start on a fresh budget once, because their Redis keys change.
 
 ## Per-client overrides (tiers)
 
@@ -310,7 +345,7 @@ The Grafana dashboard ([`deploy/grafana/dashboards/ratelimiter.json`](deploy/gra
 | `path_prefix: /shop.v1.Orders/` | every method of the service |
 | `methods: [POST]` | matches every call (`[GET]` matches none) |
 | `key: header:X-API-Key` | the `x-api-key` request metadata; missing → `INVALID_ARGUMENT` |
-| `key: ip` | the peer address, or the first `x-forwarded-for` entry with `TRUST_PROXY` |
+| `key: ip` | the peer address, or the client found in `x-forwarded-for` with `TRUSTED_PROXIES` / `TRUST_PROXY` |
 
 | Outcome | Status | Details and metadata |
 |---|---|---|
@@ -414,7 +449,7 @@ The property tests (`internal/limiter/property_test.go`) generate random traffic
 - token bucket: any interval of length `d` admits at most `burst + rate·d`;
 - sliding window counter: no fixed window admits more than `limit`, so no sliding window admits more than `2·limit`.
 
-CI runs golangci-lint, `gofmt`, `go vet`, unit tests with `-race`, a 15 s fuzz smoke run, integration tests against a Redis service container, the topology tests against a Redis Cluster and Sentinel, a Docker build, the Helm chart checks, and the chart's end-to-end test on kind.
+CI runs golangci-lint, `gofmt`, `go vet`, unit tests with `-race`, 15 s smoke runs of both fuzz targets, integration tests against a Redis service container, the topology tests against a Redis Cluster and Sentinel, a Docker build, the Helm chart checks, and the chart's end-to-end test on kind.
 
 ### Benchmarks
 
@@ -459,6 +494,7 @@ The dashboard during an outage run with search and login traffic alongside: the 
 ```
 cmd/ratelimiter/      entrypoint: build (wiring) and serve (listener, reload, graceful shutdown), tested end to end
 internal/limiter/     algorithms: Lua scripts + Redis limiter, in-memory limiter, circuit breaker, deny cache, property tests
+internal/clientip/    client address behind trusted proxies, IPv6 blocks, fuzz target
 internal/config/      YAML rules + env settings, strict validation, hot-reload store
 internal/middleware/  net/http middleware and gRPC interceptors: rule matching, client keys, headers, failure policy
 internal/metrics/     Prometheus collectors
