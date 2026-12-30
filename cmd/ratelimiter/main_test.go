@@ -43,8 +43,8 @@ func writeRules(t *testing.T, path, content string) {
 
 // startApp builds the real wiring against miniredis and serves it on a
 // random port. It returns the base URL, the Redis server, the rules file and
-// the reload channel; the app is shut down when the test ends.
-func startApp(t *testing.T) (string, *miniredis.Miniredis, string, chan os.Signal) {
+// the reload channel. extraEnv holds more settings as key, value pairs. The app is shut down when the test ends.
+func startApp(t *testing.T, extraEnv ...string) (string, *miniredis.Miniredis, string, chan os.Signal) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rulesPath := filepath.Join(t.TempDir(), "rules.yaml")
@@ -56,6 +56,9 @@ func startApp(t *testing.T) (string, *miniredis.Miniredis, string, chan os.Signa
 		"ADMIN_TOKEN":      "tok",
 		"BREAKER_FAILURES": "1",
 		"BREAKER_COOLDOWN": "1h",
+	}
+	for i := 0; i+1 < len(extraEnv); i += 2 {
+		env[extraEnv[i]] = extraEnv[i+1]
 	}
 	settings, err := config.FromEnv(func(k string) string { return env[k] })
 	if err != nil {
@@ -262,5 +265,24 @@ func TestWiringAnswersRepeatDenialsWithoutRedis(t *testing.T) {
 		if !strings.Contains(string(body), line+"\n") {
 			t.Errorf("metrics lack %s", line)
 		}
+	}
+}
+
+// The settings reach the middleware: the test client (127.0.0.1) plays the
+// proxy, and neither forged entries nor a rotating IPv6 address buy more
+// logins than the rule's two.
+func TestClientAddressBehindTrustedProxy(t *testing.T) {
+	base, mr, _, _ := startApp(t, "TRUSTED_PROXIES", "127.0.0.0/8,10.0.0.0/8", "IPV6_PREFIX", "56")
+	for i, want := range []int{200, 200, 429, 429} {
+		xff := fmt.Sprintf("1.2.3.%d, 2001:db8:0:%x::%d, 10.0.0.1", i, i, i+1)
+		if res := do(t, "POST", base+"/api/login", map[string]string{"X-Forwarded-For": xff}); res.StatusCode != want {
+			t.Fatalf("login #%d (%s): %d, want %d", i+1, xff, res.StatusCode, want)
+		}
+	}
+	if keys := mr.Keys(); len(keys) != 1 || keys[0] != "rl:{login:2001:db8::/56}:swl" {
+		t.Fatalf("Redis keys %q, want one for the client's /56", keys)
+	}
+	if res := do(t, "POST", base+"/api/login", map[string]string{"X-Forwarded-For": "203.0.113.9"}); res.StatusCode != 200 {
+		t.Fatalf("another client: %d, want 200", res.StatusCode)
 	}
 }

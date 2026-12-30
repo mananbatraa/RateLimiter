@@ -7,12 +7,13 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mananbatraa/RateLimiter/internal/clientip"
 	"github.com/mananbatraa/RateLimiter/internal/config"
 	"github.com/mananbatraa/RateLimiter/internal/limiter"
 	"github.com/mananbatraa/RateLimiter/internal/metrics"
@@ -29,10 +30,19 @@ type Options struct {
 	Rules config.Source
 	// Fallback is consulted when Limiter fails and the failure policy is
 	// "local". Typically a *limiter.MemoryLimiter.
-	Fallback   limiter.Limiter
-	Metrics    *metrics.Metrics
-	Logger     *slog.Logger
+	Fallback limiter.Limiter
+	Metrics  *metrics.Metrics
+	Logger   *slog.Logger
+	// TrustProxy believes the X-Forwarded-For entry added by whoever opened
+	// the connection. Set it only when every connection comes from a proxy.
 	TrustProxy bool
+	// TrustedProxies lists proxies to look past when reading X-Forwarded-For
+	// from right to left. See clientip.Resolver.
+	TrustedProxies []netip.Prefix
+	// IPv6Prefix is the block IPv6 clients are limited by on ip-keyed
+	// rules, so rotating through a network does not reset the limit.
+	// Defaults to 64; 128 limits every address separately.
+	IPv6Prefix int
 	// Timeout bounds each limiter call. Zero means no extra timeout.
 	Timeout time.Duration
 }
@@ -59,7 +69,7 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			clientKey, ok := ClientKey(r, rule.Key, opts.TrustProxy)
+			clientKey, ok := opts.clientKey(r, rule.Key)
 			if !ok {
 				writeError(w, http.StatusBadRequest, "missing_client_key",
 					"request is missing the "+strings.TrimPrefix(rule.Key, "header:")+" header")
@@ -100,7 +110,7 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 // dashboards can leave shadow decisions out of request totals: a request on a
 // route with a shadow rule is one request, not two.
 func (opts Options) shadow(r *http.Request, rules *config.Rules, rule *config.Rule) {
-	clientKey, ok := ClientKey(r, rule.Key, opts.TrustProxy)
+	clientKey, ok := opts.clientKey(r, rule.Key)
 	if !ok {
 		return
 	}
@@ -151,6 +161,10 @@ func (opts Options) decide(ctx context.Context, rules *config.Rules, cfg *config
 		defer cancel()
 	}
 	rule := res.Rule
+	if cfg.Key == "ip" {
+		// Overrides were matched on the exact address; count by its block.
+		clientKey = clientip.Bucket(clientKey, opts.IPv6Prefix, res.PrefixBits)
+	}
 	key := opts.Limiter.Key(res.Bucket, clientKey)
 	d.rule = rule.Limiter()
 	start := time.Now()
@@ -209,9 +223,9 @@ func ceilSeconds(d time.Duration) int64 {
 	return int64(math.Ceil(d.Seconds()))
 }
 
-// ClientKey extracts the identity a rule limits on. It returns false when the
+// clientKey extracts the identity a rule limits on. It returns false when the
 // identity is missing (for example, a required header is absent).
-func ClientKey(r *http.Request, spec string, trustProxy bool) (string, bool) {
+func (opts Options) clientKey(r *http.Request, spec string) (string, bool) {
 	switch {
 	case spec == "global":
 		return "global", true
@@ -219,24 +233,11 @@ func ClientKey(r *http.Request, spec string, trustProxy bool) (string, bool) {
 		v := strings.TrimSpace(r.Header.Get(strings.TrimPrefix(spec, "header:")))
 		return v, v != ""
 	default:
-		return clientIP(r, trustProxy), true
+		// All header lines: a proxy may add its own line instead of
+		// extending the client's, and only the last entry is the proxy's.
+		res := clientip.Resolver{TrustPeer: opts.TrustProxy, Trusted: opts.TrustedProxies}
+		return res.Resolve(r.RemoteAddr, r.Header.Values("X-Forwarded-For")), true
 	}
-}
-
-func clientIP(r *http.Request, trustProxy bool) string {
-	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
-				return ip.String()
-			}
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {

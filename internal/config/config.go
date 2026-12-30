@@ -17,6 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/mananbatraa/RateLimiter/internal/clientip"
 	"github.com/mananbatraa/RateLimiter/internal/limiter"
 )
 
@@ -111,6 +112,10 @@ type Resolution struct {
 	// Bucket names the limiter state: the rule's name, or "<rule>@<override>"
 	// so an override never shares counters with the base limit.
 	Bucket string
+	// PrefixBits is the length of the address prefix that selected the
+	// override on an ip-keyed rule (128 for a single IPv6 address), or 0. A
+	// client block must not be counted wider than this.
+	PrefixBits int
 }
 
 // Exempt reports whether the client must not be limited at all.
@@ -128,20 +133,22 @@ func (res Resolution) Tier() string {
 // map hit for exact and hashed entries plus a scan of the CIDR entries, so
 // the per-request cost stays flat however many API keys are listed.
 func (r *Rule) Resolve(clientKey string) Resolution {
-	if ov := r.match(clientKey); ov != nil {
-		return Resolution{Rule: ov.rule, Override: ov, Bucket: ov.bucket}
+	if ov, bits := r.match(clientKey); ov != nil {
+		return Resolution{Rule: ov.rule, Override: ov, Bucket: ov.bucket, PrefixBits: bits}
 	}
 	return Resolution{Rule: r, Bucket: r.Name}
 }
 
-func (r *Rule) match(clientKey string) *Override {
+// match finds clientKey's override and, on ip-keyed rules, the length of the
+// prefix that matched.
+func (r *Rule) match(clientKey string) (*Override, int) {
 	if len(r.Overrides) == 0 {
-		return nil
+		return nil, 0
 	}
 	if r.Key == "ip" {
 		addr, err := netip.ParseAddr(clientKey)
 		if err != nil {
-			return nil
+			return nil, 0
 		}
 		addr = addr.Unmap()
 		var best *prefixOverride
@@ -152,25 +159,25 @@ func (r *Rule) match(clientKey string) *Override {
 			}
 		}
 		if best != nil && best.prefix.IsSingleIP() {
-			return best.ov
+			return best.ov, best.prefix.Bits()
 		}
 		if len(r.hashed) > 0 {
 			if ov := r.hashed[sha256.Sum256([]byte(addr.String()))]; ov != nil {
-				return ov
+				return ov, addr.BitLen()
 			}
 		}
 		if best != nil {
-			return best.ov
+			return best.ov, best.prefix.Bits()
 		}
-		return nil
+		return nil, 0
 	}
 	if ov := r.exact[clientKey]; ov != nil {
-		return ov
+		return ov, 0
 	}
 	if len(r.hashed) > 0 {
-		return r.hashed[sha256.Sum256([]byte(clientKey))]
+		return r.hashed[sha256.Sum256([]byte(clientKey))], 0
 	}
-	return nil
+	return nil, 0
 }
 
 // Limiter converts the rule to the limiter package's representation.
@@ -434,22 +441,9 @@ func (r *Rule) indexClient(ov *Override, c string) (string, error) {
 		r.exact[c] = ov
 		return hashHex(c), nil
 	}
-	var p netip.Prefix
-	if strings.Contains(c, "/") {
-		var err error
-		if p, err = netip.ParsePrefix(c); err != nil {
-			return "", fmt.Errorf("invalid CIDR %q", c)
-		}
-		p = p.Masked()
-	} else {
-		a, err := netip.ParseAddr(c)
-		if err != nil {
-			return "", fmt.Errorf("%q is not an IP address or CIDR (the rule is keyed by ip)", c)
-		}
-		p = netip.PrefixFrom(a, a.BitLen())
-	}
-	if p.Addr().Is4In6() && p.Bits() >= 96 {
-		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	p, err := clientip.ParsePrefix(c)
+	if err != nil {
+		return "", fmt.Errorf("%w (the rule is keyed by ip)", err)
 	}
 	r.nets = append(r.nets, prefixOverride{prefix: p, ov: ov})
 	if p.IsSingleIP() {
@@ -502,8 +496,15 @@ type Server struct {
 	KeyPrefix       string
 	// UpstreamURL, when set, turns the server into a rate limiting reverse proxy.
 	UpstreamURL string
-	// TrustProxy makes the ip key use the first X-Forwarded-For address.
+	// TrustProxy trusts X-Forwarded-For from whoever connects: the ip key
+	// is the address the nearest proxy reported. See clientip.Resolver.
 	TrustProxy bool
+	// TrustedProxies lists the proxies whose X-Forwarded-For entries are
+	// believed, for chains of proxies and for ports clients can also reach
+	// directly.
+	TrustedProxies []netip.Prefix
+	// IPv6Prefix is the block size IPv6 clients are limited by.
+	IPv6Prefix int
 	// RedisTimeout bounds every limiter call.
 	RedisTimeout time.Duration
 	// RulesReloadInterval polls the rules file for changes. Zero disables
@@ -574,7 +575,32 @@ func FromEnv(getenv func(string) string) (Server, error) {
 	default:
 		return s, errors.New("config: TRUST_PROXY must be true or false")
 	}
+	if s.TrustedProxies, err = parseProxies(getenv("TRUSTED_PROXIES")); err != nil {
+		return s, fmt.Errorf("config: TRUSTED_PROXIES: %w", err)
+	}
+	if s.IPv6Prefix, err = strconv.Atoi(get("IPV6_PREFIX", strconv.Itoa(clientip.DefaultIPv6Prefix))); err != nil ||
+		s.IPv6Prefix < 32 || s.IPv6Prefix > 128 {
+		return s, errors.New("config: IPV6_PREFIX: must be an integer from 32 to 128")
+	}
 	return s, nil
+}
+
+func parseProxies(list string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for e := range strings.SplitSeq(list, ",") {
+		if e = strings.TrimSpace(e); e == "" {
+			continue
+		}
+		p, err := clientip.ParsePrefix(e)
+		if err != nil {
+			return nil, err
+		}
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("%q would trust every client to name its own address; list the proxies' networks", e)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // RedisAddrs splits RedisAddr into its comma-separated addresses.

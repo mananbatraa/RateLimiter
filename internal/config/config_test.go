@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -153,7 +154,7 @@ func TestFromEnv(t *testing.T) {
 	}
 	if s.ListenAddr != ":8080" || s.RedisAddr != "localhost:6379" || s.RedisTimeout != 50*time.Millisecond || s.TrustProxy ||
 		s.RulesReloadInterval != 0 || s.BreakerFailures != 5 || s.BreakerCooldown != time.Second || s.AdminToken != "" ||
-		s.DenyCacheTTL != time.Second || s.DenyCacheSize != 65536 {
+		s.DenyCacheTTL != time.Second || s.DenyCacheSize != 65536 || s.TrustedProxies != nil || s.IPv6Prefix != 64 {
 		t.Fatalf("defaults wrong: %+v", s)
 	}
 
@@ -167,18 +168,25 @@ func TestFromEnv(t *testing.T) {
 	}
 
 	env = map[string]string{"RULES_RELOAD_INTERVAL": "15s", "BREAKER_FAILURES": "3", "BREAKER_COOLDOWN": "250ms",
-		"DENY_CACHE_TTL": "0s", "DENY_CACHE_SIZE": "100"}
+		"DENY_CACHE_TTL": "0s", "DENY_CACHE_SIZE": "100", "TRUSTED_PROXIES": "10.0.0.0/8, 192.0.2.7,", "IPV6_PREFIX": "56"}
 	s, err = FromEnv(get)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.RulesReloadInterval != 15*time.Second || s.BreakerFailures != 3 || s.BreakerCooldown != 250*time.Millisecond ||
-		s.DenyCacheTTL != 0 || s.DenyCacheSize != 100 {
+		s.DenyCacheTTL != 0 || s.DenyCacheSize != 100 || fmt.Sprint(s.TrustedProxies) != "[10.0.0.0/8 192.0.2.7/32]" || s.IPv6Prefix != 56 {
 		t.Fatalf("reload/breaker/deny cache overrides wrong: %+v", s)
 	}
 
+	for _, v := range []string{"0.0.0.0/0", "::/0", "::ffff:0:0/96", "10.0.0.0/8,0.0.0.0/0"} {
+		env = map[string]string{"TRUSTED_PROXIES": v}
+		if _, err := FromEnv(get); err == nil {
+			t.Errorf("TRUSTED_PROXIES=%s trusts everyone but was accepted", v)
+		}
+	}
+
 	for k, v := range map[string]string{
-		"REDIS_DB": "x", "TRUST_PROXY": "perhaps", "REDIS_TIMEOUT": "fast",
+		"TRUSTED_PROXIES": "my-lb", "IPV6_PREFIX": "16", "REDIS_DB": "x", "TRUST_PROXY": "perhaps", "REDIS_TIMEOUT": "fast",
 		"RULES_RELOAD_INTERVAL": "-1s", "BREAKER_FAILURES": "0", "BREAKER_COOLDOWN": "soon",
 		"DENY_CACHE_TTL": "-1s", "DENY_CACHE_SIZE": "0",
 	} {

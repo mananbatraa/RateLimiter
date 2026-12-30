@@ -193,21 +193,21 @@ func TestClientKey(t *testing.T) {
 	req.RemoteAddr = "192.0.2.1:5555"
 	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
 
-	if k, _ := ClientKey(req, "ip", false); k != "192.0.2.1" {
+	if k, _ := (Options{}).clientKey(req, "ip"); k != "192.0.2.1" {
 		t.Errorf("untrusted proxy: %q", k)
 	}
-	if k, _ := ClientKey(req, "ip", true); k != "203.0.113.9" {
+	if k, _ := (Options{TrustProxy: true}).clientKey(req, "ip"); k != "10.0.0.1" {
 		t.Errorf("trusted proxy: %q", k)
 	}
 	req.Header.Set("X-Forwarded-For", "not-an-ip")
-	if k, _ := ClientKey(req, "ip", true); k != "192.0.2.1" {
+	if k, _ := (Options{TrustProxy: true}).clientKey(req, "ip"); k != "192.0.2.1" {
 		t.Errorf("garbage XFF should fall back to RemoteAddr, got %q", k)
 	}
 	req.RemoteAddr = "unix-socket"
-	if k, _ := ClientKey(req, "ip", false); k != "unix-socket" {
+	if k, _ := (Options{}).clientKey(req, "ip"); k != "unix-socket" {
 		t.Errorf("RemoteAddr without port: %q", k)
 	}
-	if k, ok := ClientKey(req, "header:X-Key", false); ok || k != "" {
+	if k, ok := (Options{}).clientKey(req, "header:X-Key"); ok || k != "" {
 		t.Errorf("missing header: %q %v", k, ok)
 	}
 }

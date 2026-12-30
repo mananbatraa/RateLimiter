@@ -39,6 +39,8 @@ jobs:
         run: go test -race -cover ./...
       - name: fuzz rules parser (smoke)
         run: go test -run '^$' -fuzz FuzzParseRules -fuzztime 15s ./internal/config/
+      - name: fuzz forged X-Forwarded-For (smoke)
+        run: go test -run '^$' -fuzz FuzzResolveIgnoresForgedPrefix -fuzztime 15s ./internal/clientip/
       - name: integration tests
         env:
           REDIS_ADDR: localhost:6379

@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -210,7 +211,10 @@ default:
 func TestGRPCTrustProxyUsesForwardedFor(t *testing.T) {
 	const rules = "default: {limit: 1, window: 1m}"
 
-	trusted := newGRPCHarness(t, rules, Options{TrustProxy: true})
+	trusted := newGRPCHarness(t, rules, Options{
+		TrustProxy:     true, // bufconn has no peer address
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")},
+	})
 	for _, ip := range []string{"10.0.0.1", "10.0.0.2"} {
 		if _, err := trusted.check(t, "x-forwarded-for", ip+", 192.168.0.1"); err != nil {
 			t.Fatalf("%s: %v", ip, err)

@@ -61,13 +61,15 @@ func New(d Deps) (http.Handler, error) {
 	}
 
 	limited := middleware.RateLimit(middleware.Options{
-		Limiter:    d.Limiter,
-		Fallback:   d.Fallback,
-		Rules:      d.Rules,
-		Metrics:    m,
-		Logger:     d.Logger,
-		TrustProxy: d.Settings.TrustProxy,
-		Timeout:    d.Settings.RedisTimeout,
+		Limiter:        d.Limiter,
+		Fallback:       d.Fallback,
+		Rules:          d.Rules,
+		Metrics:        m,
+		Logger:         d.Logger,
+		TrustProxy:     d.Settings.TrustProxy,
+		TrustedProxies: d.Settings.TrustedProxies,
+		IPv6Prefix:     d.Settings.IPv6Prefix,
+		Timeout:        d.Settings.RedisTimeout,
 	})(app)
 
 	mux := http.NewServeMux()

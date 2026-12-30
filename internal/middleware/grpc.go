@@ -29,7 +29,7 @@ const ErrorDomain = "ratelimiter"
 // middleware. A rule's path_prefix is matched against the full method name
 // ("/pkg.Service/Method", so "/pkg.Service/" covers a whole service), every
 // call counts as a POST for a rule's methods list, and header:<Name> keys read
-// request metadata. TrustProxy uses the first x-forwarded-for address.
+// request metadata. TrustProxy and TrustedProxies read x-forwarded-for metadata.
 //
 // A limited call fails with codes.ResourceExhausted carrying RetryInfo and
 // ErrorInfo details; under failure_policy "closed" a limiter outage fails
@@ -81,7 +81,7 @@ func (opts Options) checkRPC(ctx context.Context, fullMethod string, setHeader f
 		opts.shadow(r, rules, rule)
 		return nil
 	}
-	clientKey, ok := ClientKey(r, rule.Key, opts.TrustProxy)
+	clientKey, ok := opts.clientKey(r, rule.Key)
 	if !ok {
 		name := strings.ToLower(strings.TrimPrefix(rule.Key, "header:"))
 		return status.Error(codes.InvalidArgument, "request is missing the "+name+" metadata")

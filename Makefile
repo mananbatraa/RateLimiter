@@ -17,6 +17,7 @@ bench:
 
 fuzz:
 	go test -run '^$$' -fuzz FuzzParseRules -fuzztime 30s ./internal/config/
+	go test -run '^$$' -fuzz FuzzResolveIgnoresForgedPrefix -fuzztime 30s ./internal/clientip/
 
 lint:
 	gofmt -l . && go vet ./... && go vet -tags integration ./...

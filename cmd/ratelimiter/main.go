@@ -203,7 +203,8 @@ func (a *app) serve(ctx context.Context, ln net.Listener, reload <-chan os.Signa
 		a.logger.Info("listening", "addr", ln.Addr().String(), "rules", len(snap.Rules.Rules),
 			"failure_policy", snap.Rules.FailurePolicy, "sha256", snap.SHA256,
 			"redis_mode", a.settings.RedisMode, "upstream", a.settings.UpstreamURL, "rules_reload_interval", a.settings.RulesReloadInterval,
-			"admin_endpoint", a.settings.AdminToken != "")
+			"trust_proxy", a.settings.TrustProxy, "trusted_proxies", len(a.settings.TrustedProxies),
+			"ipv6_prefix", a.settings.IPv6Prefix, "admin_endpoint", a.settings.AdminToken != "")
 		errCh <- srv.Serve(ln)
 	}()
 
