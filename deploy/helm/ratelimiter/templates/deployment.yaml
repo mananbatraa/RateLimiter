@@ -96,6 +96,12 @@ spec:
               value: {{ .Values.keyPrefix | quote }}
             - name: TRUST_PROXY
               value: {{ .Values.trustProxy | quote }}
+            {{- with .Values.trustedProxies }}
+            - name: TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: IPV6_PREFIX
+              value: {{ .Values.ipv6Prefix | int64 | quote }}
             {{- if .Values.upstreamURL }}
             - name: UPSTREAM_URL
               value: {{ .Values.upstreamURL | quote }}

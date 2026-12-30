@@ -150,6 +150,19 @@
     "trustProxy": {
       "type": "boolean"
     },
+    "trustedProxies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9A-Fa-f:.]+(/[1-9][0-9]{0,2})?$"
+      },
+      "description": "Addresses or CIDRs of the proxies in front of the limiter"
+    },
+    "ipv6Prefix": {
+      "type": "integer",
+      "minimum": 32,
+      "maximum": 128
+    },
     "upstreamURL": {
       "type": "string"
     },

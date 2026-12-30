@@ -78,7 +78,14 @@ adminToken:
   existingSecretKey: admin-token
 
 keyPrefix: rl
-trustProxy: false           # use the first X-Forwarded-For address as the client IP
+# Who the client is on ip-keyed rules, when requests arrive through proxies.
+# List the proxies' networks (load balancer subnets, the ingress controller's
+# pod CIDR): X-Forwarded-For is read from the right and the first address not
+# listed is the client. trustProxy instead trusts whatever connects to the pod,
+# which is only safe if clients cannot reach the pod or Service themselves.
+trustedProxies: []          # e.g. [10.0.0.0/8]
+trustProxy: false
+ipv6Prefix: 64              # limit IPv6 clients per block of this size
 upstreamURL: ""             # proxy allowed requests here; unset serves the demo API
 breaker:
   failures: 5

@@ -33,10 +33,13 @@ lacks default 'kind: Secret'
 lacks default 'checksum/rules'
 has default 'kind: PodDisruptionBudget'
 has default 'value: "65536"'
+lacks default 'name: TRUSTED_PROXIES'
+has default 'name: IPV6_PREFIX'
 
 render production \
   --set redis.bundled=false --set redis.mode=sentinel \
   --set redis.addr='s1:26379\,s2:26379\,s3:26379' --set redis.masterName=mymaster \
+  --set 'trustedProxies={10.0.0.0/8,2001:db8::/32}' \
   --set redis.existingSecret=redis-auth --set adminToken.value=s3cret \
   --set autoscaling.enabled=true --set autoscaling.maxReplicas=12 \
   --set serviceMonitor.enabled=true --set readiness.checkRedis=true
@@ -46,6 +49,7 @@ has production 'kind: ServiceMonitor'
 has production 'path: /readyz'
 has production 'value: "s1:26379,s2:26379,s3:26379"'
 has production 'name: redis-auth'
+has production 'value: "10.0.0.0/8,2001:db8::/32"'
 has production 'admin-token: "czNjcmV0"'
 lacks production 'redis-password:'
 lacks production 't-ratelimiter-redis'
@@ -69,7 +73,8 @@ echo "ok   limiter selectors carry the component label"
 # values.schema.json must reject these.
 for bad in 'redis.bundled=false' 'redis.mode=sentinel' 'replicaCount=0' \
            'rules.reloadInterval=soon' 'redis.mode=memcached' \
-           'denyCache.ttl=forever' 'denyCache.size=0'; do
+           'denyCache.ttl=forever' 'denyCache.size=0' \
+           'trustedProxies={0.0.0.0/0}' 'trustedProxies={my-lb}' 'ipv6Prefix=16'; do
   if helm template t "$CHART" --kube-version "$KUBE_VERSION" --set "$bad" >/dev/null 2>&1; then
     fail "schema accepted --set $bad"
   fi
